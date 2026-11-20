@@ -1,0 +1,9 @@
+/target
+chain.json
+mempool.json
+*.json.tmp
+wallet.json
+/wallets
+/nodes
+/demo/run
+/demo/net
