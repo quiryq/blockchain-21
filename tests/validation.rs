@@ -1,406 +1,585 @@
-//! Тесты правил валидации. Каждое правило из ТЗ проверяется отдельным тестом.
-//! Сложность в тестах маленькая, чтобы майнинг занимал миллисекунды.
+//! Тесты правил валидации: на каждое правило из ТЗ — отдельный тест.
 
-use blockchain::MINING_REWARD;
-use blockchain::block::{Block, hash_meets_difficulty};
-use blockchain::chain::Blockchain;
-use blockchain::storage::Storage;
-use blockchain::transaction::Transaction;
-use blockchain::validation::{BlockError, ChainError, TxError, validate_block, validate_chain, validate_tx};
-use blockchain::wallet::Wallet;
+mod common;
 
-const D: usize = 2;
+use common::*;
+use unicoin::block::Block;
+use unicoin::chain::Blockchain;
+use unicoin::config::{Shop, ShopItem};
+use unicoin::keys::KeyPair;
+use unicoin::storage::Storage;
+use unicoin::transaction::{SemesterPart, Transaction, TxPayload};
+use unicoin::validation::{BlockError, ChainError, TxError, validate_block, validate_chain, validate_tx};
 
-/// Цепочка, где у Алисы 50 монет (она добыла блок #1), и кошелёк Боба.
-fn funded() -> (Blockchain, Wallet, Wallet) {
-    let alice = Wallet::generate();
-    let bob = Wallet::generate();
-    let mut chain = Blockchain::new(D);
-    chain.mine_block(&alice.address(), &mut Vec::new());
-    (chain, alice, bob)
+fn check(net: &Net, chain: &Blockchain, tx: &Transaction) -> Result<(), TxError> {
+    validate_tx(tx, chain.state(), &net.config)
 }
 
-/// Добывает блок поверх вершины цепочки с произвольным набором транзакций.
-fn mine_on(chain: &Blockchain, transactions: Vec<Transaction>) -> Block {
-    let tip = chain.tip();
-    Block::mine(tip.index + 1, tip.hash.clone(), transactions, D, || false).unwrap()
+fn block_error(net: &Net, chain: &Blockchain, block: &Block) -> BlockError {
+    validate_block(block, chain.tip(), chain.state(), &net.config, NOW).unwrap_err()
 }
 
-fn coinbase_for(chain: &Blockchain, miner: &Wallet) -> Transaction {
-    Transaction::coinbase(&miner.address(), chain.tip().index + 1)
+fn balance(chain: &Blockchain, student: &KeyPair) -> u64 {
+    chain.state().student(&student.public_key()).map_or(0, |s| s.balance)
 }
 
-fn block_error(chain: &Blockchain, block: &Block) -> BlockError {
-    validate_block(block, chain.tip(), &chain.balances(), D).unwrap_err()
-}
-
-// ---------- validate_tx ----------
-
-#[test]
-fn valid_transfer_is_accepted() {
-    let (chain, alice, bob) = funded();
-    let tx = alice.transfer(&bob.address(), 10, 1);
-    assert_eq!(validate_tx(&tx, &chain.balances()), Ok(()));
-}
-
-#[test]
-fn tx_signed_by_someone_else_is_rejected() {
-    let (chain, alice, bob) = funded();
-    // Боб пытается потратить деньги Алисы, подписав перевод своим ключом.
-    let mut tx = Transaction::new(&alice.address(), &bob.address(), 10, 1);
-    tx.sign(bob.signing_key());
-    assert_eq!(validate_tx(&tx, &chain.balances()), Err(TxError::InvalidSignature));
-}
+// ---------- общее для всех транзакций ----------
 
 #[test]
 fn tx_modified_after_signing_is_rejected() {
-    let (chain, alice, bob) = funded();
-    let mut tx = alice.transfer(&bob.address(), 10, 1);
-    tx.amount = 40;
-    assert_eq!(validate_tx(&tx, &chain.balances()), Err(TxError::InvalidSignature));
-}
-
-#[test]
-fn unsigned_tx_is_rejected() {
-    let (chain, alice, bob) = funded();
-    let tx = Transaction::new(&alice.address(), &bob.address(), 10, 1);
-    assert_eq!(validate_tx(&tx, &chain.balances()), Err(TxError::InvalidSignature));
-}
-
-#[test]
-fn tx_without_enough_funds_is_rejected() {
-    let (chain, alice, bob) = funded();
-    let tx = alice.transfer(&bob.address(), MINING_REWARD + 1, 1);
-    assert_eq!(
-        validate_tx(&tx, &chain.balances()),
-        Err(TxError::InsufficientFunds { balance: MINING_REWARD, amount: MINING_REWARD + 1 })
-    );
-    // У Боба денег нет вовсе.
-    let tx = bob.transfer(&alice.address(), 1, 1);
-    assert_eq!(
-        validate_tx(&tx, &chain.balances()),
-        Err(TxError::InsufficientFunds { balance: 0, amount: 1 })
-    );
-}
-
-#[test]
-fn replayed_nonce_is_rejected() {
-    let (mut chain, alice, bob) = funded();
-    let tx = alice.transfer(&bob.address(), 10, 1);
-    chain.mine_block(&alice.address(), &mut vec![tx.clone()]);
-    // Та же транзакция второй раз.
-    assert_eq!(
-        validate_tx(&tx, &chain.balances()),
-        Err(TxError::InvalidNonce { expected: 2, got: 1 })
-    );
-}
-
-#[test]
-fn skipped_nonce_is_rejected() {
-    let (chain, alice, bob) = funded();
-    let tx = alice.transfer(&bob.address(), 10, 3);
-    assert_eq!(
-        validate_tx(&tx, &chain.balances()),
-        Err(TxError::InvalidNonce { expected: 1, got: 3 })
-    );
-}
-
-#[test]
-fn zero_amount_is_rejected() {
-    let (chain, alice, bob) = funded();
-    let tx = alice.transfer(&bob.address(), 0, 1);
-    assert_eq!(validate_tx(&tx, &chain.balances()), Err(TxError::ZeroAmount));
-}
-
-#[test]
-fn invalid_recipient_is_rejected() {
-    let (chain, alice, _) = funded();
-    let tx = alice.transfer("nobody", 10, 1);
-    assert_eq!(validate_tx(&tx, &chain.balances()), Err(TxError::InvalidRecipient));
-}
-
-#[test]
-fn coinbase_is_not_a_regular_tx() {
-    let (chain, alice, _) = funded();
-    let tx = Transaction::coinbase(&alice.address(), 2);
-    assert_eq!(validate_tx(&tx, &chain.balances()), Err(TxError::UnexpectedCoinbase));
-}
-
-// ---------- validate_block ----------
-
-#[test]
-fn valid_block_is_accepted() {
-    let (mut chain, alice, bob) = funded();
-    let block = mine_on(&chain, vec![coinbase_for(&chain, &bob), alice.transfer(&bob.address(), 10, 1)]);
-    chain.add_block(block).unwrap();
-    assert_eq!(chain.account(&alice.address()).balance, 40);
-    assert_eq!(chain.account(&bob.address()).balance, MINING_REWARD + 10);
-}
-
-#[test]
-fn block_with_wrong_index_is_rejected() {
-    let (chain, alice, _) = funded();
-    let tip = chain.tip();
-    let coinbase = Transaction::coinbase(&alice.address(), tip.index + 2);
-    let block = Block::mine(tip.index + 2, tip.hash.clone(), vec![coinbase], D, || false).unwrap();
-    assert_eq!(block_error(&chain, &block), BlockError::InvalidIndex { expected: 2, got: 3 });
-}
-
-#[test]
-fn block_with_wrong_prev_hash_is_rejected() {
-    let (chain, alice, _) = funded();
-    let tip = chain.tip();
-    let coinbase = coinbase_for(&chain, &alice);
-    let block = Block::mine(tip.index + 1, "ff".repeat(32), vec![coinbase], D, || false).unwrap();
-    assert_eq!(block_error(&chain, &block), BlockError::InvalidPrevHash);
-}
-
-#[test]
-fn block_with_tampered_data_is_rejected() {
-    let (chain, alice, bob) = funded();
-    let mut block = mine_on(&chain, vec![coinbase_for(&chain, &alice), alice.transfer(&bob.address(), 10, 1)]);
-    block.transactions[1].amount = 20;
-    assert!(matches!(block_error(&chain, &block), BlockError::InvalidHash { .. }));
-}
-
-#[test]
-fn block_without_proof_of_work_is_rejected() {
-    let (chain, alice, _) = funded();
-    let mut block = mine_on(&chain, vec![coinbase_for(&chain, &alice)]);
-    // Хеш посчитан честно, но с nonce, при котором PoW не выполнен.
-    loop {
-        block.nonce += 1;
-        block.hash = block.calculate_hash();
-        if !hash_meets_difficulty(&block.hash, D) {
-            break;
-        }
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_students(&[&s]);
+    let mut tx = net.grade(&s, "math", SemesterPart::Att1, 10);
+    if let TxPayload::Grade { points, .. } = &mut tx.payload {
+        *points = 30;
     }
-    assert_eq!(block_error(&chain, &block), BlockError::InsufficientWork { difficulty: D });
+    assert_eq!(check(&net, &chain, &tx), Err(TxError::InvalidSignature));
 }
 
 #[test]
-fn block_without_coinbase_is_rejected() {
-    let (chain, alice, bob) = funded();
-    let empty = mine_on(&chain, vec![]);
-    assert_eq!(block_error(&chain, &empty), BlockError::MissingCoinbase);
-
-    let only_transfer = mine_on(&chain, vec![alice.transfer(&bob.address(), 10, 1)]);
-    assert_eq!(block_error(&chain, &only_transfer), BlockError::MissingCoinbase);
-}
-
-#[test]
-fn coinbase_must_be_first() {
-    let (chain, alice, bob) = funded();
-    let block = mine_on(&chain, vec![alice.transfer(&bob.address(), 10, 1), coinbase_for(&chain, &alice)]);
-    assert_eq!(block_error(&chain, &block), BlockError::MissingCoinbase);
-}
-
-#[test]
-fn block_with_two_coinbases_is_rejected() {
-    let (chain, alice, _) = funded();
-    let block = mine_on(&chain, vec![coinbase_for(&chain, &alice), coinbase_for(&chain, &alice)]);
-    assert_eq!(block_error(&chain, &block), BlockError::ExtraCoinbase { position: 1 });
-}
-
-#[test]
-fn coinbase_with_wrong_reward_is_rejected() {
-    let (chain, alice, _) = funded();
-    let mut coinbase = coinbase_for(&chain, &alice);
-    coinbase.amount = 1000;
-    let block = mine_on(&chain, vec![coinbase]);
-    assert_eq!(
-        block_error(&chain, &block),
-        BlockError::CoinbaseAmount { expected: MINING_REWARD, got: 1000 }
+fn tx_with_foreign_signer_is_rejected() {
+    // Студент подписывает своим ключом, но выдаёт себя за преподавателя.
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_students(&[&s]);
+    let mut tx = Transaction::signed(
+        TxPayload::Grade { student: s.public_key(), subject: "math".into(), part: SemesterPart::Att1, points: 30 },
+        &s,
     );
+    tx.signer = net.teacher.public_key();
+    assert_eq!(check(&net, &chain, &tx), Err(TxError::InvalidSignature));
+}
+
+// ---------- RegisterStudent ----------
+
+#[test]
+fn teacher_registers_student() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.chain();
+    assert_eq!(check(&net, &chain, &net.register(&s)), Ok(()));
 }
 
 #[test]
-fn malformed_coinbase_is_rejected() {
-    let (chain, alice, _) = funded();
-
-    let mut wrong_nonce = coinbase_for(&chain, &alice);
-    wrong_nonce.nonce = 99;
-    let block = mine_on(&chain, vec![wrong_nonce]);
-    assert!(matches!(block_error(&chain, &block), BlockError::CoinbaseMalformed(_)));
-
-    let mut signed = coinbase_for(&chain, &alice);
-    signed.signature = Some("00".repeat(64));
-    let block = mine_on(&chain, vec![signed]);
-    assert!(matches!(block_error(&chain, &block), BlockError::CoinbaseMalformed(_)));
+fn register_signed_by_non_teacher_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let tx = Transaction::signed(TxPayload::RegisterStudent { student: s.public_key() }, &s);
+    assert_eq!(check(&net, &net.chain(), &tx), Err(TxError::NotTeacher { kind: "RegisterStudent" }));
+    // Валидатор собирает блоки, но начислять и регистрировать не может.
+    let tx = Transaction::signed(TxPayload::RegisterStudent { student: s.public_key() }, &net.validators[0]);
+    assert_eq!(check(&net, &net.chain(), &tx), Err(TxError::NotTeacher { kind: "RegisterStudent" }));
 }
 
 #[test]
-fn block_with_invalid_tx_is_rejected() {
-    let (chain, alice, bob) = funded();
-    let block = mine_on(&chain, vec![coinbase_for(&chain, &bob), bob.transfer(&alice.address(), 500, 1)]);
-    assert_eq!(
-        block_error(&chain, &block),
-        BlockError::InvalidTransaction {
-            position: 1,
-            error: TxError::InsufficientFunds { balance: MINING_REWARD, amount: 500 },
-        }
-    );
+fn register_twice_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_students(&[&s]);
+    assert_eq!(check(&net, &chain, &net.register(&s)), Err(TxError::AlreadyRegistered));
 }
 
 #[test]
-fn double_spend_inside_one_block_is_rejected() {
-    let (chain, alice, bob) = funded();
-    // Оба перевода по отдельности корректны, но вместе тратят больше 50.
-    let block = mine_on(
-        &chain,
+fn register_invalid_key_is_rejected() {
+    let net = Net::new();
+    let tx = net.teacher_tx(TxPayload::RegisterStudent { student: "not-a-key".into() });
+    assert_eq!(check(&net, &net.chain(), &tx), Err(TxError::InvalidStudentKey));
+}
+
+// ---------- Attendance ----------
+
+#[test]
+fn attendance_credits_two_coins_each() {
+    let net = Net::new();
+    let (a, b) = (KeyPair::generate("a"), KeyPair::generate("b"));
+    let mut chain = net.with_students(&[&a, &b]);
+    let tx = net.attendance("l-1", vec![signed_mark(&a, "l-1", "K7M2QX"), manual_mark(&b)]);
+    assert_eq!(check(&net, &chain, &tx), Ok(()));
+    net.commit(&mut chain, vec![tx]);
+    assert_eq!(balance(&chain, &a), 2);
+    assert_eq!(balance(&chain, &b), 2);
+    let visit = &chain.state().student(&b.public_key()).unwrap().visits[0];
+    assert!(visit.manual);
+    // 2026-11-28 — 13-я неделя от 2026-09-01: вторая часть семестра.
+    assert_eq!(visit.part, SemesterPart::Att2);
+}
+
+#[test]
+fn attendance_signed_by_student_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_students(&[&s]);
+    let tx = Transaction::signed(attendance_payload("l-1", vec![signed_mark(&s, "l-1", "AAAAAA")]), &s);
+    assert_eq!(check(&net, &chain, &tx), Err(TxError::NotTeacher { kind: "Attendance" }));
+}
+
+#[test]
+fn attendance_lesson_recorded_twice_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let mut chain = net.with_students(&[&s]);
+    net.commit(&mut chain, vec![net.attendance("l-1", vec![manual_mark(&s)])]);
+    let again = net.attendance("l-1", vec![signed_mark(&s, "l-1", "AAAAAA")]);
+    assert_eq!(check(&net, &chain, &again), Err(TxError::DuplicateLesson("l-1".into())));
+}
+
+#[test]
+fn attendance_with_unregistered_student_is_rejected() {
+    let net = Net::new();
+    let (a, stranger) = (KeyPair::generate("a"), KeyPair::generate("x"));
+    let chain = net.with_students(&[&a]);
+    let tx = net.attendance("l-1", vec![manual_mark(&a), manual_mark(&stranger)]);
+    assert!(matches!(check(&net, &chain, &tx), Err(TxError::UnknownStudent(_))));
+}
+
+#[test]
+fn attendance_with_student_twice_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_students(&[&s]);
+    let tx = net.attendance("l-1", vec![signed_mark(&s, "l-1", "AAAAAA"), manual_mark(&s)]);
+    assert!(matches!(check(&net, &chain, &tx), Err(TxError::DuplicateStudent(_))));
+}
+
+#[test]
+fn attendance_with_forged_student_signature_is_rejected() {
+    let net = Net::new();
+    let (a, b) = (KeyPair::generate("a"), KeyPair::generate("b"));
+    let chain = net.with_students(&[&a, &b]);
+    // Преподаватель не может выдать «ручную» отметку за отсканированную:
+    // подпись студента b сделана над другой парой.
+    let mut forged = signed_mark(&b, "l-other", "AAAAAA");
+    forged.student = b.public_key();
+    let tx = net.attendance("l-1", vec![signed_mark(&a, "l-1", "AAAAAA"), forged]);
+    assert!(matches!(check(&net, &chain, &tx), Err(TxError::InvalidStudentSignature(_))));
+    // Подпись чужим ключом.
+    let mut stolen = signed_mark(&a, "l-1", "AAAAAA");
+    stolen.student = b.public_key();
+    let tx = net.attendance("l-1", vec![stolen]);
+    assert!(matches!(check(&net, &chain, &tx), Err(TxError::InvalidStudentSignature(_))));
+}
+
+#[test]
+fn attendance_empty_is_rejected() {
+    let net = Net::new();
+    let tx = net.attendance("l-1", vec![]);
+    assert_eq!(check(&net, &net.chain(), &tx), Err(TxError::EmptyAttendance));
+}
+
+#[test]
+fn attendance_with_bad_fields_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_students(&[&s]);
+    let mut payload = attendance_payload("l-1", vec![manual_mark(&s)]);
+    if let TxPayload::Attendance { subject, .. } = &mut payload {
+        *subject = "history".into();
+    }
+    assert_eq!(check(&net, &chain, &net.teacher_tx(payload)), Err(TxError::UnknownSubject("history".into())));
+
+    let mut payload = attendance_payload("l-1", vec![manual_mark(&s)]);
+    if let TxPayload::Attendance { date, .. } = &mut payload {
+        *date = "2026-02-30".into();
+    }
+    assert_eq!(check(&net, &chain, &net.teacher_tx(payload)), Err(TxError::InvalidField("date")));
+
+    let tx = net.attendance("L|1", vec![manual_mark(&s)]);
+    assert_eq!(check(&net, &chain, &tx), Err(TxError::InvalidField("lesson_id")));
+}
+
+// ---------- Grade ----------
+
+#[test]
+fn grades_credit_points_as_coins() {
+    // Демо-сценарий: Атт 1 = 27, Атт 2 = 24, Финал = 35 → +86 монет.
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let mut chain = net.with_students(&[&s]);
+    net.commit(
+        &mut chain,
         vec![
-            coinbase_for(&chain, &bob),
-            alice.transfer(&bob.address(), 30, 1),
-            alice.transfer(&bob.address(), 30, 2),
+            net.grade(&s, "math", SemesterPart::Att1, 27),
+            net.grade(&s, "math", SemesterPart::Att2, 24),
+            net.grade(&s, "math", SemesterPart::Final, 35),
         ],
     );
+    assert_eq!(balance(&chain, &s), 86);
+}
+
+#[test]
+fn grade_signed_by_student_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_students(&[&s]);
+    let tx = Transaction::signed(
+        TxPayload::Grade { student: s.public_key(), subject: "math".into(), part: SemesterPart::Final, points: 40 },
+        &s,
+    );
+    assert_eq!(check(&net, &chain, &tx), Err(TxError::NotTeacher { kind: "Grade" }));
+}
+
+#[test]
+fn grade_out_of_range_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_students(&[&s]);
+    let cases = [(SemesterPart::Att1, 45, 30), (SemesterPart::Att2, 31, 30), (SemesterPart::Final, 41, 40)];
+    for (part, points, max) in cases {
+        assert_eq!(
+            check(&net, &chain, &net.grade(&s, "math", part, points)),
+            Err(TxError::PointsOutOfRange { part: part.label(), max, got: points })
+        );
+        assert_eq!(check(&net, &chain, &net.grade(&s, "math", part, max)), Ok(()));
+    }
+}
+
+#[test]
+fn grade_set_twice_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let mut chain = net.with_students(&[&s]);
+    net.commit(&mut chain, vec![net.grade(&s, "math", SemesterPart::Att1, 27)]);
     assert_eq!(
-        block_error(&chain, &block),
-        BlockError::InvalidTransaction {
-            position: 2,
-            error: TxError::InsufficientFunds { balance: 20, amount: 30 },
-        }
+        check(&net, &chain, &net.grade(&s, "math", SemesterPart::Att1, 10)),
+        Err(TxError::GradeAlreadySet { part: SemesterPart::Att1.label() })
+    );
+    // Другая часть семестра и другой предмет — можно.
+    assert_eq!(check(&net, &chain, &net.grade(&s, "math", SemesterPart::Att2, 10)), Ok(()));
+    assert_eq!(check(&net, &chain, &net.grade(&s, "prog", SemesterPart::Att1, 10)), Ok(()));
+}
+
+#[test]
+fn grade_for_unknown_student_or_subject_is_rejected() {
+    let net = Net::new();
+    let (s, stranger) = (KeyPair::generate("s"), KeyPair::generate("x"));
+    let chain = net.with_students(&[&s]);
+    assert!(matches!(
+        check(&net, &chain, &net.grade(&stranger, "math", SemesterPart::Att1, 10)),
+        Err(TxError::UnknownStudent(_))
+    ));
+    assert_eq!(
+        check(&net, &chain, &net.grade(&s, "history", SemesterPart::Att1, 10)),
+        Err(TxError::UnknownSubject("history".into()))
     );
 }
 
-// ---------- validate_chain ----------
+// ---------- Purchase ----------
 
 #[test]
-fn valid_chain_passes() {
-    let (mut chain, alice, bob) = funded();
-    chain.mine_block(&alice.address(), &mut vec![alice.transfer(&bob.address(), 10, 1)]);
-    let balances = validate_chain(chain.blocks(), D).unwrap();
-    assert_eq!(balances[&alice.address()].balance, 90);
-    assert_eq!(balances[&bob.address()].balance, 10);
+fn purchase_burns_coins_and_creates_order() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let mut chain = net.with_coins(&s, 86);
+    let tx = purchase(&s, "coffee", 20, 1);
+    assert_eq!(check(&net, &chain, &tx), Ok(()));
+    net.commit(&mut chain, vec![tx.clone()]);
+    assert_eq!(balance(&chain, &s), 66);
+    let order = &chain.state().orders[0];
+    assert_eq!((order.id.as_str(), order.item.as_str(), order.price), (tx.id().as_str(), "coffee", 20));
 }
 
 #[test]
-fn tampered_amount_is_reported_with_block_number() {
-    let (mut chain, alice, bob) = funded();
-    chain.mine_block(&alice.address(), &mut vec![alice.transfer(&bob.address(), 10, 1)]);
-    chain.mine_block(&alice.address(), &mut Vec::new());
+fn purchase_without_enough_coins_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_coins(&s, 66);
+    assert_eq!(
+        check(&net, &chain, &purchase(&s, "hoodie", 300, 1)),
+        Err(TxError::InsufficientFunds { balance: 66, price: 300 })
+    );
+}
 
-    let mut blocks = chain.blocks().to_vec();
-    blocks[2].transactions[1].amount = 45;
-    let err = validate_chain(&blocks, D).unwrap_err();
+#[test]
+fn purchase_with_wrong_price_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_coins(&s, 50);
+    assert_eq!(
+        check(&net, &chain, &purchase(&s, "coffee", 1, 1)),
+        Err(TxError::PriceMismatch { expected: 20, got: 1 })
+    );
+}
+
+#[test]
+fn purchase_of_unknown_item_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_coins(&s, 50);
+    assert_eq!(check(&net, &chain, &purchase(&s, "car", 1, 1)), Err(TxError::UnknownItem("car".into())));
+}
+
+#[test]
+fn purchase_with_wrong_nonce_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_coins(&s, 50);
+    assert_eq!(
+        check(&net, &chain, &purchase(&s, "tea", 15, 2)),
+        Err(TxError::InvalidNonce { expected: 1, got: 2 })
+    );
+}
+
+#[test]
+fn same_purchase_sent_twice_is_charged_once() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let mut chain = net.with_coins(&s, 50);
+    let tx = purchase(&s, "coffee", 20, 1);
+
+    // Дважды в одной очереди: в блок попадает одна.
+    let (accepted, rejected) = chain.split_queue(vec![tx.clone(), tx.clone()]);
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(rejected[0].1, TxError::InvalidNonce { expected: 2, got: 1 });
+
+    // Дважды в одном блоке: блок отклоняется.
+    let both = net.block_in_slot(&chain, chain.tip().slot + 1, vec![tx.clone(), tx.clone()]);
     assert!(matches!(
-        err,
-        ChainError::InvalidBlock { position: 2, error: BlockError::InvalidHash { .. } }
+        block_error(&net, &chain, &both),
+        BlockError::InvalidTransaction { position: 1, error: TxError::InvalidNonce { .. } }
     ));
-    assert!(err.to_string().starts_with("блок #2 испорчен"));
+
+    // Повтор после того, как покупка попала в блок.
+    net.commit(&mut chain, vec![tx.clone()]);
+    assert_eq!(check(&net, &chain, &tx), Err(TxError::InvalidNonce { expected: 2, got: 1 }));
+    assert_eq!(balance(&chain, &s), 30);
 }
 
 #[test]
-fn recomputed_hash_breaks_the_next_link() {
-    let (mut chain, alice, _) = funded();
-    chain.mine_block(&alice.address(), &mut Vec::new());
-    chain.mine_block(&alice.address(), &mut Vec::new());
+fn purchase_by_non_student_is_rejected() {
+    let net = Net::new();
+    let stranger = KeyPair::generate("x");
+    assert_eq!(check(&net, &net.chain(), &purchase(&stranger, "tea", 15, 1)), Err(TxError::NotStudent));
+    // Преподаватель тоже не может тратить: у него нет счёта.
+    assert_eq!(check(&net, &net.chain(), &purchase(&net.teacher, "tea", 15, 1)), Err(TxError::NotStudent));
+}
 
-    // Подделали блок #1 и честно пересчитали его хеш, но PoW заново не делали.
-    let mut blocks = chain.blocks().to_vec();
-    blocks[1].timestamp += 1;
-    blocks[1].hash = blocks[1].calculate_hash();
-    let err = validate_chain(&blocks, D).unwrap_err();
-    // Либо хеш не удовлетворяет сложности, либо (если повезло) рвётся связь с блоком #2.
+#[test]
+fn purchase_signed_by_someone_else_is_rejected() {
+    let net = Net::new();
+    let (s, thief) = (KeyPair::generate("s"), KeyPair::generate("t"));
+    let chain = net.with_coins(&s, 50);
+    let mut tx = purchase(&thief, "tea", 15, 1);
+    tx.signer = s.public_key();
+    assert_eq!(check(&net, &chain, &tx), Err(TxError::InvalidSignature));
+}
+
+// ---------- блок и правила PoA ----------
+
+#[test]
+fn honest_block_is_accepted_and_validators_take_turns() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let mut chain = net.chain();
+    net.commit(&mut chain, vec![net.register(&s)]);
+    net.commit(&mut chain, vec![net.grade(&s, "math", SemesterPart::Att1, 1)]);
+    net.commit(&mut chain, vec![net.grade(&s, "math", SemesterPart::Att2, 1)]);
+    let signers: Vec<_> = chain.blocks()[1..].iter().map(|b| net.config.validator(&b.validator).unwrap().name.clone()).collect();
+    assert_eq!(signers, ["Кафедра", "Студсовет", "Деканат"]); // слоты 1, 2, 3
+}
+
+#[test]
+fn block_from_non_validator_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.chain();
+    let intruder = KeyPair::generate("Чужой");
+    let block = net.block_by(&chain, &intruder, 1, vec![net.register(&s)]);
+    assert!(matches!(block_error(&net, &chain, &block), BlockError::UnknownValidator(_)));
+    // Преподаватель тоже не может собирать блоки.
+    let block = net.block_by(&chain, &net.teacher, 1, vec![net.register(&s)]);
+    assert!(matches!(block_error(&net, &chain, &block), BlockError::UnknownValidator(_)));
+}
+
+#[test]
+fn block_in_someone_elses_slot_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.chain();
+    // Слот 1 — Кафедры, а блок подписал Деканат.
+    let block = net.block_by(&chain, &net.validators[0], 1, vec![net.register(&s)]);
+    assert_eq!(
+        block_error(&net, &chain, &block),
+        BlockError::WrongSlot { slot: 1, expected: "Кафедра".into(), got: "Деканат".into() }
+    );
+}
+
+#[test]
+fn block_slot_must_grow() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let mut chain = net.chain();
+    let first = net.block_in_slot(&chain, 4, vec![net.register(&s)]);
+    chain.add_block(first, NOW).unwrap();
+    // Слот 1 принадлежит Кафедре, но он раньше слота 4 предыдущего блока.
+    let block = net.block_in_slot(&chain, 1, vec![net.grade(&s, "math", SemesterPart::Att1, 1)]);
+    assert_eq!(block_error(&net, &chain, &block), BlockError::SlotNotAfterPrevious { slot: 1, prev: 4 });
+    // Два блока в одном слоте тоже нельзя.
+    let block = net.block_in_slot(&chain, 4, vec![net.grade(&s, "math", SemesterPart::Att1, 1)]);
+    assert_eq!(block_error(&net, &chain, &block), BlockError::SlotNotAfterPrevious { slot: 4, prev: 4 });
+}
+
+#[test]
+fn block_from_future_slot_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.chain();
+    let future = (NOW - START) / SLOT + 10;
+    let block = net.block_in_slot(&chain, future, vec![net.register(&s)]);
+    assert_eq!(block_error(&net, &chain, &block), BlockError::SlotInFuture { slot: future });
+}
+
+#[test]
+fn block_timestamp_outside_slot_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.chain();
+    let key = net.owner(1);
+    let block = Block::new_signed(1, 1, START + 3 * SLOT, chain.tip().hash.clone(), vec![net.register(&s)], key);
+    assert_eq!(block_error(&net, &chain, &block), BlockError::TimestampOutsideSlot { slot: 1 });
+}
+
+#[test]
+fn block_with_forged_signature_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.chain();
+    // Деканат подписал блок, но записал в него ключ Кафедры, чей сейчас слот.
+    let mut block = net.block_by(&chain, &net.validators[0], 1, vec![net.register(&s)]);
+    block.validator = net.validators[1].public_key();
+    block.hash = block.calculate_hash();
+    assert_eq!(block_error(&net, &chain, &block), BlockError::InvalidSignature);
+}
+
+#[test]
+fn block_with_tampered_transaction_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_students(&[&s]);
+    let mut block = net.block_in_slot(&chain, 2, vec![net.grade(&s, "math", SemesterPart::Att1, 10)]);
+    if let TxPayload::Grade { points, .. } = &mut block.transactions[0].payload {
+        *points = 30;
+    }
+    assert!(matches!(block_error(&net, &chain, &block), BlockError::InvalidHash { .. }));
+}
+
+#[test]
+fn block_not_linked_to_previous_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.chain();
+    let key = net.owner(1);
+    let block = Block::new_signed(1, 1, START + SLOT, "ab".repeat(32), vec![net.register(&s)], key);
+    assert_eq!(block_error(&net, &chain, &block), BlockError::InvalidPrevHash);
+    let block = Block::new_signed(2, 1, START + SLOT, chain.tip().hash.clone(), vec![net.register(&s)], key);
+    assert_eq!(block_error(&net, &chain, &block), BlockError::InvalidIndex { expected: 1, got: 2 });
+}
+
+#[test]
+fn empty_block_is_rejected() {
+    let net = Net::new();
+    let chain = net.chain();
+    let block = net.block_in_slot(&chain, 1, vec![]);
+    assert_eq!(block_error(&net, &chain, &block), BlockError::Empty);
+}
+
+#[test]
+fn block_with_invalid_transaction_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_students(&[&s]);
+    let block = net.block_in_slot(&chain, 2, vec![net.grade(&s, "math", SemesterPart::Att1, 45)]);
     assert!(matches!(
-        err,
-        ChainError::InvalidBlock { position: 1, error: BlockError::InsufficientWork { .. } }
-            | ChainError::InvalidBlock { position: 2, error: BlockError::InvalidPrevHash }
+        block_error(&net, &chain, &block),
+        BlockError::InvalidTransaction { position: 0, error: TxError::PointsOutOfRange { .. } }
     ));
 }
 
 #[test]
-fn tampered_genesis_is_rejected() {
-    let (chain, _, _) = funded();
+fn build_block_skips_invalid_transactions_and_empty_queue() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.chain();
+    let key = net.owner(1);
+    assert!(chain.build_block(key, 1, START + SLOT, vec![]).is_none());
+    let bad = net.grade(&s, "math", SemesterPart::Att1, 10); // студент ещё не зарегистрирован
+    let block = chain.build_block(key, 1, START + SLOT, vec![bad, net.register(&s)]).unwrap();
+    assert_eq!(block.transactions.len(), 1);
+    assert_eq!(validate_block(&block, chain.tip(), chain.state(), &net.config, NOW).map(|_| ()), Ok(()));
+}
+
+// ---------- цепочка ----------
+
+#[test]
+fn validate_chain_rebuilds_state() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let mut chain = net.with_coins(&s, 50);
+    net.commit(&mut chain, vec![purchase(&s, "coffee", 20, 1)]);
+    let state = validate_chain(chain.blocks(), &net.config, NOW).unwrap();
+    assert_eq!(state.student(&s.public_key()).unwrap().balance, 30);
+    assert_eq!(state.orders.len(), 1);
+}
+
+#[test]
+fn tampered_grade_in_chain_is_found() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let mut chain = net.with_students(&[&s]);
+    net.commit(&mut chain, vec![net.grade(&s, "math", SemesterPart::Att1, 27)]);
+    net.commit(&mut chain, vec![purchase(&s, "tea", 15, 1)]);
     let mut blocks = chain.blocks().to_vec();
-    blocks[0].timestamp = 1;
-    assert_eq!(validate_chain(&blocks, D), Err(ChainError::InvalidGenesis));
+    if let TxPayload::Grade { points, .. } = &mut blocks[2].transactions[0].payload {
+        *points = 30;
+    }
+    assert!(matches!(
+        validate_chain(&blocks, &net.config, NOW),
+        Err(ChainError::InvalidBlock { position: 2, error: BlockError::InvalidHash { .. } })
+    ));
 }
 
 #[test]
-fn empty_chain_is_rejected() {
-    assert_eq!(validate_chain(&[], D), Err(ChainError::Empty));
-}
-
-// ---------- майнинг, длиннейшая цепочка, сохранение ----------
-
-#[test]
-fn mine_block_drops_invalid_transactions() {
-    let (mut chain, alice, bob) = funded();
-    let mut queue = vec![
-        alice.transfer(&bob.address(), 10, 1),
-        alice.transfer(&bob.address(), 10, 1), // повтор nonce
-        bob.transfer(&alice.address(), 1000, 1), // нет денег
-    ];
-    let mined = chain.mine_block(&alice.address(), &mut queue);
-    assert!(queue.is_empty());
-    assert_eq!(mined.block.transactions.len(), 2);
-    assert_eq!(mined.rejected.len(), 2);
-    assert!(hash_meets_difficulty(&mined.block.hash, D));
+fn chain_with_other_genesis_or_shop_is_rejected() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_students(&[&s]);
+    // Те же ключи, но в магазине поменяли цену: genesis-блок уже другой.
+    let mut shop = Shop::default_catalog();
+    shop.items.push(ShopItem { id: "pen".into(), name: "Ручка".into(), price: 5 });
+    let other = unicoin::config::ChainConfig::new(net.config.genesis.clone(), shop).unwrap();
+    assert_eq!(validate_chain(chain.blocks(), &other, NOW).unwrap_err(), ChainError::InvalidGenesis);
 }
 
 #[test]
-fn longer_valid_chain_replaces_shorter() {
-    let (short_chain, alice, _) = funded();
-    let mut long_chain = short_chain.clone();
-    long_chain.mine_block(&alice.address(), &mut Vec::new());
+fn longer_chain_wins_and_orphaned_transactions_come_back() {
+    let net = Net::new();
+    let (a, b) = (KeyPair::generate("a"), KeyPair::generate("b"));
+    let base = net.with_students(&[&a, &b]);
 
-    let mut ours = short_chain.clone();
-    assert_eq!(ours.replace_if_longer(long_chain.blocks().to_vec()), Ok(true));
-    assert_eq!(ours.blocks().len(), 3);
-    // Короче или такой же длины — не берём.
-    assert_eq!(ours.replace_if_longer(short_chain.blocks().to_vec()), Ok(false));
-}
+    // Наша ветка: один блок с оценкой студенту a.
+    let mut ours = base.clone();
+    let lost = net.grade(&a, "math", SemesterPart::Att1, 10);
+    net.commit(&mut ours, vec![lost.clone()]);
+    // Чужая ветка длиннее: два блока, оценки нет.
+    let mut theirs = base.clone();
+    net.commit(&mut theirs, vec![net.grade(&b, "math", SemesterPart::Att1, 5)]);
+    net.commit(&mut theirs, vec![net.grade(&b, "math", SemesterPart::Att2, 5)]);
 
-#[test]
-fn longer_but_invalid_chain_is_rejected() {
-    let (mut ours, alice, _) = funded();
-    let mut theirs = ours.clone();
-    theirs.mine_block(&alice.address(), &mut Vec::new());
-    let mut blocks = theirs.blocks().to_vec();
-    blocks[2].transactions[0].amount = 1_000_000;
-    assert!(ours.replace_if_longer(blocks).is_err());
-    assert_eq!(ours.blocks().len(), 2);
+    assert_eq!(theirs.clone().replace_if_longer(ours.blocks().to_vec(), NOW), Ok(None));
+    let orphaned = ours.replace_if_longer(theirs.blocks().to_vec(), NOW).unwrap().unwrap();
+    assert_eq!(orphaned, vec![lost]);
+    assert_eq!(ours.blocks(), theirs.blocks());
 }
 
 #[test]
 fn chain_survives_save_and_load() {
+    let net = Net::new();
+    let s = KeyPair::generate("s");
+    let chain = net.with_coins(&s, 40);
     let dir = tempfile::tempdir().unwrap();
     let storage = Storage::new(dir.path());
-    let (chain, _, _) = funded();
     storage.save_chain(&chain).unwrap();
-    let loaded = storage.load_chain(D).unwrap();
+    let loaded = storage.load_chain(net.config.clone(), NOW).unwrap();
     assert_eq!(loaded.blocks(), chain.blocks());
-}
-
-#[test]
-fn tampered_file_fails_to_load() {
-    let dir = tempfile::tempdir().unwrap();
-    let storage = Storage::new(dir.path());
-    let (chain, _, _) = funded();
-    storage.save_chain(&chain).unwrap();
-
-    let path = storage.chain_path();
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, text.replace("\"amount\": 50", "\"amount\": 5000")).unwrap();
-    assert!(storage.load_chain(D).is_err());
-}
-
-#[test]
-fn end_to_end_scenario() {
-    // Два кошелька → mine → send → mine → балансы сходятся.
-    let alice = Wallet::generate();
-    let bob = Wallet::generate();
-    let mut chain = Blockchain::new(D);
-
-    chain.mine_block(&alice.address(), &mut Vec::new());
-    assert_eq!(chain.account(&alice.address()).balance, 50);
-
-    let mut queue = vec![alice.transfer(&bob.address(), 20, 1)];
-    chain.mine_block(&alice.address(), &mut queue);
-
-    assert_eq!(chain.account(&alice.address()).balance, 80);
-    assert_eq!(chain.account(&bob.address()).balance, 20);
-    assert_eq!(chain.account(&alice.address()).nonce, 1);
-    assert!(validate_chain(chain.blocks(), D).is_ok());
+    assert_eq!(balance(&loaded, &s), 40);
 }

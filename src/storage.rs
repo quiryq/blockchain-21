@@ -1,19 +1,31 @@
-//! Хранение на диске: `chain.json` (цепочка) и `mempool.json` (очередь переводов).
+//! Файлы узла в его каталоге данных.
 //!
-//! Очередь — обычный `Vec<Transaction>`. В файл она пишется потому, что
-//! каждая команда CLI — отдельный запуск программы, и `send` должен
-//! передать перевод следующему `mine`.
+//! - `chain.json` — цепочка, сохраняется после каждого блока;
+//! - `students.json` — заявки на регистрацию: ключ → имя и номер студенческого
+//!   (имена в цепочку не пишутся);
+//! - `issued.json` — заказы, отмеченные «Выдано» (вне блокчейна).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::block::Block;
 use crate::chain::Blockchain;
-use crate::transaction::Transaction;
+use crate::config::ChainConfig;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudentInfo {
+    pub name: String,
+    pub student_id: String,
+    pub requested_at: u64,
+}
+
+pub type Students = BTreeMap<String, StudentInfo>;
 
 #[derive(Debug, Clone)]
 pub struct Storage {
@@ -29,8 +41,12 @@ impl Storage {
         self.dir.join("chain.json")
     }
 
-    pub fn mempool_path(&self) -> PathBuf {
-        self.dir.join("mempool.json")
+    fn students_path(&self) -> PathBuf {
+        self.dir.join("students.json")
+    }
+
+    fn issued_path(&self) -> PathBuf {
+        self.dir.join("issued.json")
     }
 
     /// Читает блоки без проверки. `None`, если файла ещё нет.
@@ -38,21 +54,16 @@ impl Storage {
         read_json(&self.chain_path())
     }
 
-    /// Загружает цепочку и проверяет её через `validate_chain()`.
-    /// Если файла нет, создаёт цепочку из genesis-блока и сохраняет её.
-    pub fn load_chain(&self, difficulty: usize) -> anyhow::Result<Blockchain> {
+    /// Загружает и проверяет цепочку. Если файла нет — цепочка из genesis.
+    pub fn load_chain(&self, config: Arc<ChainConfig>, now: u64) -> anyhow::Result<Blockchain> {
         match self.read_blocks()? {
-            Some(blocks) => Blockchain::from_blocks(blocks, difficulty).with_context(|| {
+            Some(blocks) => Blockchain::from_blocks(blocks, config, now).with_context(|| {
                 format!(
                     "{} не прошёл проверку (подробности: `chain validate`)",
                     self.chain_path().display()
                 )
             }),
-            None => {
-                let chain = Blockchain::new(difficulty);
-                self.save_chain(&chain)?;
-                Ok(chain)
-            }
+            None => Ok(Blockchain::new(config)),
         }
     }
 
@@ -60,34 +71,44 @@ impl Storage {
         write_json(&self.chain_path(), chain.blocks())
     }
 
-    pub fn load_mempool(&self) -> anyhow::Result<Vec<Transaction>> {
-        Ok(read_json(&self.mempool_path())?.unwrap_or_default())
+    /// Откладывает испорченный `chain.json` в сторону, чтобы узел мог начать
+    /// заново и забрать цепочку у соседей. Возвращает новое имя файла.
+    pub fn set_aside_chain(&self) -> anyhow::Result<PathBuf> {
+        let target = self.dir.join("chain.broken.json");
+        fs::rename(self.chain_path(), &target)
+            .with_context(|| format!("не удалось переименовать {}", self.chain_path().display()))?;
+        Ok(target)
     }
 
-    pub fn save_mempool(&self, queue: &[Transaction]) -> anyhow::Result<()> {
-        write_json(&self.mempool_path(), queue)
+    pub fn load_students(&self) -> anyhow::Result<Students> {
+        Ok(read_json(&self.students_path())?.unwrap_or_default())
+    }
+
+    pub fn save_students(&self, students: &Students) -> anyhow::Result<()> {
+        write_json(&self.students_path(), students)
+    }
+
+    pub fn load_issued(&self) -> anyhow::Result<BTreeSet<String>> {
+        Ok(read_json(&self.issued_path())?.unwrap_or_default())
+    }
+
+    pub fn save_issued(&self, issued: &BTreeSet<String>) -> anyhow::Result<()> {
+        write_json(&self.issued_path(), issued)
     }
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("не удалось прочитать {}", path.display())),
-    };
-    // Блокнот и PowerShell 5.1 иногда сохраняют UTF-8 с BOM — пропускаем его.
-    let json = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let value = serde_json::from_str(json)
-        .with_context(|| format!("{} — некорректный JSON", path.display()))?;
-    Ok(Some(value))
+    match fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => crate::config::read_json(path).map(Some),
+    }
 }
 
 /// Пишет во временный файл и переименовывает его: так при сбое на диске
 /// остаётся либо старая, либо новая версия, но не обрывок.
-fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Result<()> {
+pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        fs::create_dir_all(dir)
-            .with_context(|| format!("не удалось создать каталог {}", dir.display()))?;
+        fs::create_dir_all(dir).with_context(|| format!("не удалось создать каталог {}", dir.display()))?;
     }
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_string_pretty(value)?)

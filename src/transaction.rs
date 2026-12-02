@@ -1,86 +1,204 @@
-//! Перевод монет и его подпись.
+//! Транзакции UniCoin и их подпись.
+//!
+//! Типов четыре: `RegisterStudent`, `Attendance`, `Grade` (подписывает
+//! преподаватель) и `Purchase` (подписывает студент). Типа `Transfer` нет
+//! сознательно: монеты нельзя передать другому студенту, только заработать
+//! и потратить в магазине.
+//!
+//! Подписываемые данные — не JSON, а строка фиксированного формата
+//! (см. [`Transaction::signing_bytes`]). Так браузер телефона и узел на Rust
+//! гарантированно подписывают и проверяют одни и те же байты.
 
-use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::MINING_REWARD;
-use crate::wallet::parse_address;
+use crate::keys::{KeyPair, verify_signature};
+
+/// Часть семестра, за которую ставится оценка.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SemesterPart {
+    Att1,
+    Att2,
+    Final,
+}
+
+impl SemesterPart {
+    pub const ALL: [SemesterPart; 3] = [SemesterPart::Att1, SemesterPart::Att2, SemesterPart::Final];
+
+    /// Максимум баллов: 30 + 30 + 40 = 100 за предмет.
+    pub fn max_points(self) -> u32 {
+        match self {
+            SemesterPart::Att1 | SemesterPart::Att2 => 30,
+            SemesterPart::Final => 40,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SemesterPart::Att1 => "Att1",
+            SemesterPart::Att2 => "Att2",
+            SemesterPart::Final => "Final",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SemesterPart::Att1 => "Аттестация 1",
+            SemesterPart::Att2 => "Аттестация 2",
+            SemesterPart::Final => "Финальный экзамен",
+        }
+    }
+}
+
+/// Как студент попал в список пары.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Mark {
+    /// Студент сам отсканировал QR: подпись его ключом над
+    /// [`checkin_message`] с кодом, который был на экране.
+    Signed { code: String, signature: String },
+    /// Преподаватель добавил студента вручную («без подписи студента»).
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttendanceEntry {
+    pub student: String,
+    pub mark: Mark,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum TxPayload {
+    /// Студент с этим ключом появляется в системе. Имя в цепочку не пишется.
+    RegisterStudent { student: String },
+    /// Закрытая пара: +2 монеты каждому из списка.
+    Attendance {
+        lesson_id: String,
+        subject: String,
+        /// Дата пары, `YYYY-MM-DD`.
+        date: String,
+        entries: Vec<AttendanceEntry>,
+    },
+    /// Оценка за часть семестра: +баллы монет.
+    Grade {
+        student: String,
+        subject: String,
+        part: SemesterPart,
+        points: u32,
+    },
+    /// Покупка в магазине: монеты сжигаются. `nonce` — номер покупки
+    /// студента (прошлый + 1), защищает от повторной отправки.
+    Purchase { item: String, price: u64, nonce: u64 },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transaction {
-    /// Адрес отправителя (публичный ключ в hex). `None` — coinbase-транзакция.
-    pub from: Option<String>,
-    /// Адрес получателя.
-    pub to: String,
-    pub amount: u64,
-    /// Порядковый номер перевода отправителя: прошлый + 1.
-    /// Защищает от повторной отправки той же транзакции.
-    /// У coinbase здесь номер блока, чтобы награды не совпадали.
-    pub nonce: u64,
-    /// Подпись Ed25519 в hex. У coinbase её нет.
-    pub signature: Option<String>,
+    pub payload: TxPayload,
+    /// Публичный ключ того, кто подписал: преподавателя или студента (для покупки).
+    pub signer: String,
+    /// Подпись Ed25519 над [`Transaction::signing_bytes`], hex.
+    pub signature: String,
 }
 
 impl Transaction {
-    /// Неподписанный перевод. Подписать его нужно через [`Transaction::sign`].
-    pub fn new(from: &str, to: &str, amount: u64, nonce: u64) -> Self {
+    /// Транзакция, подписанная ключом с узла (ключ преподавателя).
+    pub fn signed(payload: TxPayload, key: &KeyPair) -> Self {
+        let signer = key.public_key();
+        let signature = key.sign(&Self::signing_bytes(&payload, &signer));
         Transaction {
-            from: Some(from.to_owned()),
-            to: to.to_owned(),
-            amount,
-            nonce,
-            signature: None,
+            payload,
+            signer,
+            signature,
         }
     }
 
-    /// Награда майнеру за блок `block_index`.
-    pub fn coinbase(to: &str, block_index: u64) -> Self {
-        Transaction {
-            from: None,
-            to: to.to_owned(),
-            amount: MINING_REWARD,
-            nonce: block_index,
-            signature: None,
-        }
+    /// Байты, которые подписываются: все поля, кроме подписи, одной строкой.
+    ///
+    /// Все поля, кроме ключей и чисел, — идентификаторы из [`crate::config::is_valid_id`],
+    /// коды из букв и цифр или даты: в них нет `|`, `:` и `,`, поэтому
+    /// разные транзакции не могут дать одну и ту же строку.
+    pub fn signing_bytes(payload: &TxPayload, signer: &str) -> Vec<u8> {
+        let s = match payload {
+            TxPayload::RegisterStudent { student } => {
+                format!("unicoin|register|{student}|{signer}")
+            }
+            TxPayload::Attendance {
+                lesson_id,
+                subject,
+                date,
+                entries,
+            } => {
+                let list: Vec<String> = entries
+                    .iter()
+                    .map(|e| match &e.mark {
+                        Mark::Signed { code, signature } => {
+                            format!("{}:signed:{code}:{signature}", e.student)
+                        }
+                        Mark::Manual => format!("{}:manual", e.student),
+                    })
+                    .collect();
+                format!(
+                    "unicoin|attendance|{lesson_id}|{subject}|{date}|{}|{signer}",
+                    list.join(",")
+                )
+            }
+            TxPayload::Grade {
+                student,
+                subject,
+                part,
+                points,
+            } => format!(
+                "unicoin|grade|{student}|{subject}|{}|{points}|{signer}",
+                part.as_str()
+            ),
+            TxPayload::Purchase { item, price, nonce } => purchase_message(item, *price, *nonce, signer),
+        };
+        s.into_bytes()
     }
 
-    pub fn is_coinbase(&self) -> bool {
-        self.from.is_none()
-    }
-
-    /// Подписывает перевод. Ключ должен соответствовать адресу `from`,
-    /// иначе [`Transaction::verify`] вернёт `false`.
-    pub fn sign(&mut self, key: &SigningKey) {
-        let signature = key.sign(&self.signing_bytes());
-        self.signature = Some(hex::encode(signature.to_bytes()));
-    }
-
-    /// Подпись есть и сделана ключом отправителя над текущими полями.
+    /// Подпись верна и сделана ключом `signer`.
     pub fn verify(&self) -> bool {
-        let (Some(from), Some(signature)) = (&self.from, &self.signature) else {
-            return false;
-        };
-        let Some(public_key) = parse_address(from) else {
-            return false;
-        };
-        let Some(bytes) = hex::decode(signature).ok().and_then(|b| <[u8; 64]>::try_from(b).ok())
-        else {
-            return false;
-        };
-        public_key
-            .verify_strict(&self.signing_bytes(), &Signature::from_bytes(&bytes))
-            .is_ok()
+        verify_signature(
+            &self.signer,
+            &Self::signing_bytes(&self.payload, &self.signer),
+            &self.signature,
+        )
     }
 
-    /// Байты, которые подписываются: все поля, кроме самой подписи.
-    fn signing_bytes(&self) -> Vec<u8> {
-        format!(
-            "rust-blockchain-tx|{}|{}|{}|{}",
-            self.from.as_deref().unwrap_or(""),
-            self.to,
-            self.amount,
-            self.nonce
-        )
-        .into_bytes()
+    /// Идентификатор: SHA-256 от подписываемых байт. Одинаковые по смыслу
+    /// транзакции получают один id, поэтому повтор легко распознать.
+    pub fn id(&self) -> String {
+        hex::encode(Sha256::digest(Self::signing_bytes(&self.payload, &self.signer)))
     }
+
+    pub fn kind(&self) -> &'static str {
+        match self.payload {
+            TxPayload::RegisterStudent { .. } => "RegisterStudent",
+            TxPayload::Attendance { .. } => "Attendance",
+            TxPayload::Grade { .. } => "Grade",
+            TxPayload::Purchase { .. } => "Purchase",
+        }
+    }
+}
+
+/// Строка, которую телефон подписывает при отметке на паре.
+pub fn checkin_message(lesson_id: &str, code: &str, student: &str) -> String {
+    format!("unicoin|checkin|{lesson_id}|{code}|{student}")
+}
+
+/// Строка, которую телефон подписывает при покупке.
+pub fn purchase_message(item: &str, price: u64, nonce: u64, student: &str) -> String {
+    format!("unicoin|purchase|{item}|{price}|{nonce}|{student}")
+}
+
+/// Короткий код заказа, который студент показывает при получении:
+/// первые 6 символов id транзакции покупки.
+pub fn order_code(tx_id: &str) -> String {
+    tx_id.chars().take(6).collect::<String>().to_uppercase()
+}
+
+/// Код из QR: только буквы и цифры, до 16 символов.
+pub fn is_valid_code(code: &str) -> bool {
+    (1..=16).contains(&code.len()) && code.bytes().all(|c| c.is_ascii_alphanumeric())
 }

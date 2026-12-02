@@ -1,48 +1,43 @@
-//! Цепочка блоков: балансы, добавление блоков и майнинг.
+//! Цепочка блоков: состояние, сборка блока в свой слот и выбор
+//! длиннейшей цепочки.
+
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::block::Block;
+use crate::config::ChainConfig;
+use crate::keys::KeyPair;
+use crate::state::State;
 use crate::transaction::Transaction;
-use crate::validation::{
-    Account, Balances, BlockError, ChainError, TxError, apply_tx, validate_block, validate_chain,
-    validate_tx,
-};
+use crate::validation::{BlockError, ChainError, TxError, validate_block, validate_chain, validate_tx};
 
 /// Цепочка всегда непуста и корректна: начинается с genesis, а каждый блок
-/// прошёл [`validate_block`]. Сложность не хранится в файле, её задаёт код.
+/// прошёл [`validate_block`]. Состояние после последнего блока хранится
+/// рядом, чтобы не пересчитывать его на каждый запрос.
 #[derive(Debug, Clone)]
 pub struct Blockchain {
     blocks: Vec<Block>,
-    difficulty: usize,
+    state: State,
+    config: Arc<ChainConfig>,
 }
 
-/// Заготовка блока: всё, кроме найденного nonce.
-pub struct BlockTemplate {
-    pub index: u64,
-    pub prev_hash: String,
-    /// Coinbase и прошедшие проверку переводы из очереди.
-    pub transactions: Vec<Transaction>,
-    /// Переводы из очереди, которые не прошли проверку.
-    pub rejected: Vec<(Transaction, TxError)>,
-}
-
-pub struct MinedBlock {
-    pub block: Block,
-    pub rejected: Vec<(Transaction, TxError)>,
-}
+/// Результат разбора очереди: что ещё может попасть в блок, а что уже никогда.
+pub type SplitQueue = (Vec<Transaction>, Vec<(Transaction, TxError)>);
 
 impl Blockchain {
     /// Новая цепочка из одного genesis-блока.
-    pub fn new(difficulty: usize) -> Self {
+    pub fn new(config: Arc<ChainConfig>) -> Self {
         Blockchain {
-            blocks: vec![Block::genesis()],
-            difficulty,
+            blocks: vec![Block::genesis(&config)],
+            state: State::default(),
+            config,
         }
     }
 
     /// Цепочка из готовых блоков (например, прочитанных из файла).
-    pub fn from_blocks(blocks: Vec<Block>, difficulty: usize) -> Result<Self, ChainError> {
-        validate_chain(&blocks, difficulty)?;
-        Ok(Blockchain { blocks, difficulty })
+    pub fn from_blocks(blocks: Vec<Block>, config: Arc<ChainConfig>, now: u64) -> Result<Self, ChainError> {
+        let state = validate_chain(&blocks, &config, now)?;
+        Ok(Blockchain { blocks, state, config })
     }
 
     pub fn blocks(&self) -> &[Block] {
@@ -53,111 +48,86 @@ impl Blockchain {
         self.blocks.last().expect("в цепочке всегда есть genesis")
     }
 
-    pub fn difficulty(&self) -> usize {
-        self.difficulty
+    pub fn state(&self) -> &State {
+        &self.state
     }
 
-    /// Балансы, пересчитанные проходом по всей цепочке.
-    pub fn balances(&self) -> Balances {
-        let mut balances = Balances::new();
-        for tx in self.blocks.iter().flat_map(|b| &b.transactions) {
-            apply_tx(&mut balances, tx);
-        }
-        balances
+    pub fn config(&self) -> &ChainConfig {
+        &self.config
     }
 
-    pub fn account(&self, address: &str) -> Account {
-        self.balances().get(address).copied().unwrap_or_default()
-    }
-
-    /// Балансы с учётом очереди: что будет, если все корректные переводы
-    /// из неё попадут в следующий блок.
-    pub fn pending_state(&self, queue: &[Transaction]) -> Balances {
-        let mut state = self.balances();
-        split_valid(&mut state, queue.to_vec());
+    /// Состояние с учётом очереди: что будет, если все корректные
+    /// транзакции из неё попадут в следующий блок.
+    pub fn pending_state(&self, queue: &[Transaction]) -> State {
+        let mut state = self.state.clone();
+        split_valid(&mut state, queue.to_vec(), &self.config);
         state
     }
 
-    /// Разделяет очередь на переводы, которые ещё могут попасть в блок,
-    /// и те, что уже никогда не пройдут проверку.
-    pub fn split_queue(&self, queue: Vec<Transaction>) -> (Vec<Transaction>, Vec<(Transaction, TxError)>) {
-        let mut state = self.balances();
-        split_valid(&mut state, queue)
+    /// Делит очередь на транзакции, которые ещё могут попасть в блок,
+    /// и те, что уже никогда не пройдут проверку (например, уже в цепочке).
+    pub fn split_queue(&self, queue: Vec<Transaction>) -> SplitQueue {
+        let mut state = self.state.clone();
+        split_valid(&mut state, queue, &self.config)
     }
 
     /// Добавляет блок в конец цепочки, если он проходит проверку.
-    pub fn add_block(&mut self, block: Block) -> Result<(), BlockError> {
-        validate_block(&block, self.tip(), &self.balances(), self.difficulty)?;
+    pub fn add_block(&mut self, block: Block, now: u64) -> Result<(), BlockError> {
+        self.state = validate_block(&block, self.tip(), &self.state, &self.config, now)?;
         self.blocks.push(block);
         Ok(())
     }
 
-    /// Собирает заготовку следующего блока: coinbase для `miner` и
-    /// переводы из очереди, которые проходят проверку по порядку.
-    pub fn build_template(&self, miner: &str, queue: Vec<Transaction>) -> BlockTemplate {
+    /// Собирает и подписывает следующий блок из транзакций очереди, которые
+    /// проходят проверку по порядку. `None`, если таких нет: пустые блоки
+    /// не создаются. Блок в цепочку не добавляется.
+    pub fn build_block(&self, key: &KeyPair, slot: u64, timestamp: u64, queue: Vec<Transaction>) -> Option<Block> {
+        let (accepted, _) = self.split_queue(queue);
+        if accepted.is_empty() {
+            return None;
+        }
         let tip = self.tip();
-        let index = tip.index + 1;
-        let coinbase = Transaction::coinbase(miner, index);
-
-        let mut state = self.balances();
-        apply_tx(&mut state, &coinbase);
-        let (accepted, rejected) = split_valid(&mut state, queue);
-
-        let mut transactions = Vec::with_capacity(accepted.len() + 1);
-        transactions.push(coinbase);
-        transactions.extend(accepted);
-        BlockTemplate {
-            index,
-            prev_hash: tip.hash.clone(),
-            transactions,
-            rejected,
-        }
-    }
-
-    /// Берёт все транзакции из очереди, добавляет coinbase, перебирает nonce
-    /// и дописывает найденный блок в цепочку. Очередь после вызова пуста:
-    /// принятые переводы ушли в блок, отклонённые возвращаются в `rejected`.
-    pub fn mine_block(&mut self, miner: &str, queue: &mut Vec<Transaction>) -> MinedBlock {
-        let template = self.build_template(miner, std::mem::take(queue));
-        let block = Block::mine(
-            template.index,
-            template.prev_hash,
-            template.transactions,
-            self.difficulty,
-            || false,
-        )
-        .expect("без флага остановки майнинг всегда находит блок");
-        self.add_block(block.clone())
-            .expect("блок собран из проверенных транзакций и должен быть корректным");
-        MinedBlock {
-            block,
-            rejected: template.rejected,
-        }
+        Some(Block::new_signed(tip.index + 1, slot, timestamp, tip.hash.clone(), accepted, key))
     }
 
     /// Заменяет цепочку на `blocks`, если она длиннее и проходит проверку.
-    /// Возвращает `true`, если замена произошла.
-    pub fn replace_if_longer(&mut self, blocks: Vec<Block>) -> Result<bool, ChainError> {
+    /// Возвращает транзакции из нашей проигравшей ветки, которых нет в новой
+    /// цепочке: их нужно вернуть в очередь. `None` — замены не было.
+    pub fn replace_if_longer(&mut self, blocks: Vec<Block>, now: u64) -> Result<Option<Vec<Transaction>>, ChainError> {
         if blocks.len() <= self.blocks.len() {
-            return Ok(false);
+            return Ok(None);
         }
-        validate_chain(&blocks, self.difficulty)?;
+        let state = validate_chain(&blocks, &self.config, now)?;
+        let common = self
+            .blocks
+            .iter()
+            .zip(&blocks)
+            .take_while(|(a, b)| a.hash == b.hash)
+            .count();
+        let kept: HashSet<String> = blocks[common..]
+            .iter()
+            .flat_map(|b| &b.transactions)
+            .map(Transaction::id)
+            .collect();
+        let orphaned = self.blocks[common..]
+            .iter()
+            .flat_map(|b| b.transactions.iter().cloned())
+            .filter(|tx| !kept.contains(&tx.id()))
+            .collect();
         self.blocks = blocks;
-        Ok(true)
+        self.state = state;
+        Ok(Some(orphaned))
     }
 }
 
-/// Проверяет переводы по порядку, применяя корректные к `state`.
-fn split_valid(
-    state: &mut Balances,
-    queue: Vec<Transaction>,
-) -> (Vec<Transaction>, Vec<(Transaction, TxError)>) {
+/// Проверяет транзакции по порядку, применяя корректные к `state`.
+fn split_valid(state: &mut State, queue: Vec<Transaction>, config: &ChainConfig) -> SplitQueue {
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     for tx in queue {
-        match validate_tx(&tx, state) {
+        match validate_tx(&tx, state, config) {
             Ok(()) => {
-                apply_tx(state, &tx);
+                state.apply(&tx, config, None);
                 accepted.push(tx);
             }
             Err(error) => rejected.push((tx, error)),

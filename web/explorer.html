@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UniCoin · обозреватель</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>UniCoin · обозреватель блоков</h1>
+    <span class="sub">Копия цепочки этого узла. Имена студентов здесь не показываются: в цепочке их нет.</span>
+  </header>
+  <main id="explorer"></main>
+  <script type="module">
+    import { mountExplorer } from '/static/explorer.js';
+    mountExplorer(document.getElementById('explorer'));
+  </script>
+</body>
+</html>

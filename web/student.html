@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UniCoin</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>UniCoin</h1>
+    <span class="sub" id="who"></span>
+  </header>
+
+  <main class="narrow">
+    <div id="loading" class="card muted">Загрузка…</div>
+
+    <!-- Регистрация -->
+    <div id="view-register" class="hidden">
+      <div class="card">
+        <h2>Регистрация</h2>
+        <p class="muted small">
+          Телефон создаст ключ, которым вы будете подписывать отметки на парах и покупки.
+          Ключ хранится только в этом браузере и никуда не отправляется — на узел уходит
+          только публичная часть. Имя в блокчейн не записывается.
+        </p>
+        <form id="register-form">
+          <label for="reg-name">Имя и фамилия</label>
+          <input id="reg-name" required maxlength="100" autocomplete="name">
+          <label for="reg-id">Номер студенческого</label>
+          <input id="reg-id" required maxlength="30">
+          <p></p>
+          <button type="submit" class="big" id="reg-submit">Создать ключ и отправить заявку</button>
+        </form>
+        <div id="reg-error" class="notice err hidden"></div>
+      </div>
+    </div>
+
+    <!-- Ожидание подтверждения -->
+    <div id="view-waiting" class="hidden">
+      <div class="card">
+        <h2>Заявка отправлена</h2>
+        <p id="waiting-text">Преподаватель должен подтвердить регистрацию в панели. Страница обновится сама.</p>
+        <p class="muted small">Ваш ключ: <span class="mono" id="waiting-key"></span></p>
+      </div>
+    </div>
+
+    <!-- Отметка на паре (по ссылке из QR) -->
+    <div id="checkin-card" class="card hidden">
+      <h2>Отметка на паре</h2>
+      <button class="big" id="checkin-btn">Отметиться</button>
+      <div id="checkin-result" class="notice hidden"></div>
+    </div>
+
+    <!-- Основной экран -->
+    <div id="view-main" class="hidden">
+      <nav class="tabs" style="margin: 0 -16px 16px; padding: 0 8px;">
+        <button data-tab="home">Главная</button>
+        <button data-tab="grades">Оценки</button>
+        <button data-tab="shop">Магазин</button>
+      </nav>
+
+      <section data-tab="home">
+        <div class="card">
+          <div class="muted small">Баланс</div>
+          <div class="balance"><span id="balance">0</span> <span class="small muted">монет</span></div>
+          <div id="pending-balance" class="small muted"></div>
+        </div>
+        <div class="card">
+          <h2>История</h2>
+          <div id="history"></div>
+        </div>
+      </section>
+
+      <section data-tab="grades">
+        <div class="card">
+          <h2>Оценки</h2>
+          <div class="table-wrap"><table id="grades"></table></div>
+        </div>
+        <div class="card">
+          <h2>Посещаемость</h2>
+          <p class="muted small">Число посещённых пар по частям семестра: недели 1–7, 8–14 и до экзамена.</p>
+          <div class="table-wrap"><table id="attendance"></table></div>
+        </div>
+      </section>
+
+      <section data-tab="shop">
+        <div id="order-result" class="card hidden"></div>
+        <div class="card">
+          <h2>Магазин</h2>
+          <p class="muted small">Монеты сжигаются при покупке. Покажите код заказа, чтобы получить товар.</p>
+          <div class="shop" id="shop"></div>
+        </div>
+        <div class="card">
+          <h2>Мои заказы</h2>
+          <div id="orders"></div>
+        </div>
+      </section>
+
+      <p class="small muted" style="text-align:center">
+        Ключ: <span class="mono" id="my-key"></span> ·
+        <a href="#" id="forget">забыть ключ</a>
+      </p>
+    </div>
+  </main>
+
+  <script type="module" src="/static/student.js"></script>
+</body>
+</html>

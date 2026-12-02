@@ -1,0 +1,422 @@
+//! Открытое API: телефон студента, обозреватель блоков и сведения о сети.
+
+use std::sync::Arc;
+
+use axum::extract::{Json, Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::Node;
+use crate::block::Block;
+use crate::keys::{is_valid_public_key, verify_signature};
+use crate::lesson::CheckinError;
+use crate::state::State as ChainState;
+use crate::time::unix_now;
+use crate::transaction::{SemesterPart, Transaction, TxPayload, checkin_message, order_code};
+use crate::validation::{TxError, validate_chain};
+
+pub fn routes() -> Router<Arc<Node>> {
+    Router::new()
+        .route("/api/info", get(info))
+        .route("/api/status", get(status))
+        .route("/api/chain", get(chain))
+        .route("/api/chain/validate", get(validate))
+        .route("/api/register", post(register))
+        .route("/api/student/{key}", get(student))
+        .route("/api/checkin", post(checkin))
+        .route("/api/shop", get(shop))
+        .route("/api/purchase", post(purchase))
+        .route("/api/selftest", post(selftest))
+}
+
+// ---------- ошибки ----------
+
+/// Ошибка API: статус и сообщение для человека, в JSON `{"error": "..."}`.
+pub struct ApiError(pub StatusCode, pub String);
+
+pub type ApiResult<T> = Result<Json<T>, ApiError>;
+
+pub fn bad_request(message: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, message.into())
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<TxError> for ApiError {
+    fn from(e: TxError) -> Self {
+        bad_request(e.to_string())
+    }
+}
+
+impl From<CheckinError> for ApiError {
+    fn from(e: CheckinError) -> Self {
+        let status = match e {
+            CheckinError::LessonNotFound => StatusCode::NOT_FOUND,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        ApiError(status, e.to_string())
+    }
+}
+
+/// Внешний адрес узла для ссылок в QR: `public_url` из конфига, а если его
+/// нет — адрес, по которому пришёл запрос (через туннель это HTTPS-адрес).
+pub fn base_url(node: &Node, headers: &HeaderMap) -> String {
+    if let Some(url) = &node.public_url {
+        return url.clone();
+    }
+    let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let host = get("x-forwarded-host")
+        .or_else(|| get(header::HOST.as_str()))
+        .map_or_else(|| format!("127.0.0.1:{}", node.port), str::to_owned);
+    let proto = get("x-forwarded-proto").unwrap_or("http");
+    format!("{proto}://{host}")
+}
+
+// ---------- сведения о сети и обозреватель ----------
+
+async fn info(State(node): State<Arc<Node>>) -> Json<Value> {
+    let g = &node.config.genesis;
+    Json(json!({
+        "node": node.name,
+        "panel": node.teacher.is_some(),
+        "network_start": g.network_start,
+        "slot_seconds": g.slot_seconds,
+        "validators": g.validators,
+        "teachers": g.teachers,
+        "subjects": g.subjects,
+        "semester_start": g.semester_start,
+        "shop": node.config.shop.items,
+        "parts": SemesterPart::ALL.map(|p| json!({ "id": p, "label": p.label(), "max": p.max_points() })),
+    }))
+}
+
+async fn status(State(node): State<Arc<Node>>) -> Json<Value> {
+    let now_ms = crate::time::unix_now_ms();
+    let slot = node.config.slot_at(now_ms / 1000);
+    let (height, tip, mempool) = {
+        let inner = node.lock();
+        (inner.chain.tip().index, inner.chain.tip().hash.clone(), inner.mempool.len())
+    };
+    Json(json!({
+        "node": node.name,
+        "validator": node.validator.as_ref().map(|v| v.name()),
+        "height": height,
+        "tip": tip,
+        "mempool": mempool,
+        "slot": slot,
+        "slot_owner": slot.map(|s| node.config.validator_for(s).name.clone()),
+        "slot_ms_left": slot.map(|s| (node.config.slot_start(s + 1) * 1000).saturating_sub(now_ms)),
+        "peers": node.peers.iter().map(|p| p.url.clone()).collect::<Vec<_>>(),
+    }))
+}
+
+async fn chain(State(node): State<Arc<Node>>) -> Json<Vec<Block>> {
+    Json(node.lock().chain.blocks().to_vec())
+}
+
+/// «Проверить цепочку»: проход от genesis с проверкой каждого блока.
+async fn validate(State(node): State<Arc<Node>>) -> Json<Value> {
+    let blocks = node.lock().chain.blocks().to_vec();
+    match validate_chain(&blocks, &node.config, unix_now()) {
+        Ok(_) => Json(json!({ "ok": true, "blocks": blocks.len() })),
+        Err(e) => Json(json!({ "ok": false, "blocks": blocks.len(), "error": e.to_string() })),
+    }
+}
+
+// ---------- регистрация ----------
+
+#[derive(Deserialize)]
+struct RegisterRequest {
+    public_key: String,
+    name: String,
+    student_id: String,
+}
+
+/// Заявка на регистрацию. В цепочку она попадёт, когда преподаватель
+/// подтвердит её в панели (транзакция `RegisterStudent`).
+async fn register(State(node): State<Arc<Node>>, Json(req): Json<RegisterRequest>) -> ApiResult<Value> {
+    let name = req.name.trim();
+    let student_id = req.student_id.trim();
+    if !is_valid_public_key(&req.public_key) {
+        return Err(bad_request("неверный публичный ключ"));
+    }
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(bad_request("укажите имя (до 100 символов)"));
+    }
+    if student_id.is_empty() || student_id.chars().count() > 30 {
+        return Err(bad_request("укажите номер студенческого (до 30 символов)"));
+    }
+    if node.lock().chain.state().is_registered(&req.public_key) {
+        return Err(bad_request("этот ключ уже зарегистрирован"));
+    }
+    let mut students = node.students();
+    students.insert(
+        req.public_key.clone(),
+        crate::storage::StudentInfo {
+            name: name.to_owned(),
+            student_id: student_id.to_owned(),
+            requested_at: unix_now(),
+        },
+    );
+    node.storage
+        .save_students(&students)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    node.log(format!("заявка на регистрацию: {name} ({student_id})"));
+    Ok(Json(json!({ "status": "requested" })))
+}
+
+// ---------- страница студента ----------
+
+#[derive(Serialize)]
+struct HistoryView {
+    amount: i64,
+    description: String,
+    time: Option<u64>,
+    block: Option<u64>,
+    pending: bool,
+}
+
+#[derive(Serialize)]
+struct GradesView {
+    subject: String,
+    name: String,
+    att1: Option<u32>,
+    att2: Option<u32>,
+    #[serde(rename = "final")]
+    final_: Option<u32>,
+    total: u32,
+}
+
+#[derive(Serialize)]
+struct AttendanceView {
+    subject: String,
+    name: String,
+    att1: usize,
+    att2: usize,
+    #[serde(rename = "final")]
+    final_: usize,
+    manual: usize,
+}
+
+#[derive(Serialize)]
+pub struct OrderView {
+    pub id: String,
+    pub code: String,
+    pub student: String,
+    pub item: String,
+    pub item_name: String,
+    pub price: u64,
+    pub time: Option<u64>,
+    /// `pending` — ждёт блока, `paid` — в цепочке, `issued` — выдан.
+    pub status: &'static str,
+}
+
+/// Заказы из состояния (с учётом очереди), новые сверху.
+pub fn order_views(node: &Node, state: &ChainState, student: Option<&str>) -> Vec<OrderView> {
+    let issued = node.issued();
+    state
+        .orders
+        .iter()
+        .rev()
+        .filter(|o| student.is_none_or(|s| o.student == s))
+        .map(|o| OrderView {
+            id: o.id.clone(),
+            code: order_code(&o.id),
+            student: o.student.clone(),
+            item: o.item.clone(),
+            item_name: node.config.item_name(&o.item).to_owned(),
+            price: o.price,
+            time: o.at.map(|a| a.timestamp),
+            status: match (o.at, issued.contains(&o.id)) {
+                (None, _) => "pending",
+                (Some(_), false) => "paid",
+                (Some(_), true) => "issued",
+            },
+        })
+        .collect()
+}
+
+/// Статус регистрации: в цепочке, ждёт блока, ждёт подтверждения, неизвестен.
+pub fn registration_status(node: &Node, chain_state: &ChainState, pending: &ChainState, key: &str) -> &'static str {
+    if chain_state.is_registered(key) {
+        "registered"
+    } else if pending.is_registered(key) {
+        "approving"
+    } else if node.students().contains_key(key) {
+        "requested"
+    } else {
+        "unknown"
+    }
+}
+
+/// Баланс, история, оценки, посещаемость по частям семестра и заказы.
+async fn student(State(node): State<Arc<Node>>, Path(key): Path<String>) -> ApiResult<Value> {
+    if !is_valid_public_key(&key) {
+        return Err(bad_request("неверный публичный ключ"));
+    }
+    let (chain_state, pending) = {
+        let inner = node.lock();
+        (inner.chain.state().clone(), inner.chain.pending_state(&inner.mempool))
+    };
+    let status = registration_status(&node, &chain_state, &pending, &key);
+    let name = node.students().get(&key).map(|s| s.name.clone());
+    let balance = chain_state.student(&key).map_or(0, |s| s.balance);
+    let Some(s) = pending.student(&key) else {
+        return Ok(Json(json!({ "public_key": key, "name": name, "status": status })));
+    };
+
+    let history: Vec<HistoryView> = s
+        .history
+        .iter()
+        .rev()
+        .map(|h| HistoryView {
+            amount: h.amount,
+            description: h.description.clone(),
+            time: h.at.map(|a| a.timestamp),
+            block: h.at.map(|a| a.block),
+            pending: h.at.is_none(),
+        })
+        .collect();
+    let subjects = &node.config.genesis.subjects;
+    let grades: Vec<GradesView> = subjects
+        .iter()
+        .map(|subj| {
+            let get = |p| s.grades.get(&(subj.id.clone(), p)).copied();
+            let (att1, att2, final_) = (get(SemesterPart::Att1), get(SemesterPart::Att2), get(SemesterPart::Final));
+            GradesView {
+                subject: subj.id.clone(),
+                name: subj.name.clone(),
+                att1,
+                att2,
+                final_,
+                total: [att1, att2, final_].iter().flatten().sum(),
+            }
+        })
+        .collect();
+    let attendance: Vec<AttendanceView> = subjects
+        .iter()
+        .map(|subj| {
+            let visits: Vec<_> = s.visits.iter().filter(|v| v.subject == subj.id).collect();
+            let count = |p| visits.iter().filter(|v| v.part == p).count();
+            AttendanceView {
+                subject: subj.id.clone(),
+                name: subj.name.clone(),
+                att1: count(SemesterPart::Att1),
+                att2: count(SemesterPart::Att2),
+                final_: count(SemesterPart::Final),
+                manual: visits.iter().filter(|v| v.manual).count(),
+            }
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "public_key": key,
+        "name": name,
+        "status": status,
+        "balance": balance,
+        "pending_balance": s.balance,
+        "next_nonce": s.nonce + 1,
+        "history": history,
+        "grades": grades,
+        "attendance": attendance,
+        "orders": order_views(&node, &pending, Some(&key)),
+    })))
+}
+
+// ---------- отметка на паре ----------
+
+#[derive(Deserialize)]
+struct CheckinRequest {
+    lesson_id: String,
+    code: String,
+    student: String,
+    signature: String,
+}
+
+/// Подпись верна, студент зарегистрирован, пара открыта, код свежий,
+/// студент ещё не отмечался. Отметка попадает в список пары, но пока
+/// не в блокчейн.
+async fn checkin(State(node): State<Arc<Node>>, Json(req): Json<CheckinRequest>) -> ApiResult<Value> {
+    let message = checkin_message(&req.lesson_id, &req.code, &req.student);
+    if !verify_signature(&req.student, message.as_bytes(), &req.signature) {
+        return Err(bad_request("подпись недействительна"));
+    }
+    let registered = {
+        let inner = node.lock();
+        inner.chain.pending_state(&inner.mempool).is_registered(&req.student)
+    };
+    if !registered {
+        return Err(bad_request("вы ещё не зарегистрированы: дождитесь подтверждения преподавателя"));
+    }
+    let subject = {
+        let mut lessons = node.lessons();
+        let lesson = lessons.get_mut(&req.lesson_id)?;
+        lesson.checkin(&req.student, &req.code, &req.signature, unix_now())?;
+        lesson.subject.clone()
+    };
+    let name = node.students().get(&req.student).map(|s| s.name.clone());
+    node.log(format!(
+        "отметка на паре {}: {}",
+        req.lesson_id,
+        name.as_deref().unwrap_or(&crate::short(&req.student))
+    ));
+    Ok(Json(json!({ "ok": true, "subject": node.config.subject_name(&subject) })))
+}
+
+// ---------- магазин ----------
+
+async fn shop(State(node): State<Arc<Node>>) -> Json<Value> {
+    Json(json!(node.config.shop.items))
+}
+
+#[derive(Deserialize)]
+struct PurchaseRequest {
+    student: String,
+    item: String,
+    price: u64,
+    nonce: u64,
+    signature: String,
+}
+
+/// Подписанная студентом покупка. Монеты сжигаются, когда она попадёт в блок;
+/// код заказа известен сразу.
+async fn purchase(State(node): State<Arc<Node>>, Json(req): Json<PurchaseRequest>) -> ApiResult<Value> {
+    let tx = Transaction {
+        payload: TxPayload::Purchase {
+            item: req.item,
+            price: req.price,
+            nonce: req.nonce,
+        },
+        signer: req.student,
+        signature: req.signature,
+    };
+    let id = tx.id();
+    if !node.submit_tx(tx)? {
+        return Err(bad_request("эта покупка уже отправлена"));
+    }
+    Ok(Json(json!({ "order_id": id, "code": order_code(&id) })))
+}
+
+// ---------- самопроверка подписи на телефоне ----------
+
+#[derive(Deserialize)]
+struct SelftestRequest {
+    public_key: String,
+    message: String,
+    signature: String,
+}
+
+/// Проверяет подпись, сделанную в браузере, тем же `ed25519-dalek`,
+/// что и транзакции. Нужна, чтобы перед демо убедиться, что телефон умеет Ed25519.
+async fn selftest(Json(req): Json<SelftestRequest>) -> Json<Value> {
+    let ok = verify_signature(&req.public_key, req.message.as_bytes(), &req.signature);
+    Json(json!({ "ok": ok }))
+}

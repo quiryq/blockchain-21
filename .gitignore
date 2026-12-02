@@ -1,9 +1,14 @@
 /target
 chain.json
+chain.broken.json
+students.json
+issued.json
 mempool.json
-*.json.tmp
 wallet.json
+*.json.tmp
+/keys
 /wallets
 /nodes
+/demo/unicoin
 /demo/run
 /demo/net

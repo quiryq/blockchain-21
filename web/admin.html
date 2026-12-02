@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UniCoin · панель преподавателя</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>UniCoin · панель преподавателя</h1>
+    <span class="sub" id="node-name"></span>
+  </header>
+  <nav class="tabs">
+    <button data-tab="students">Студенты</button>
+    <button data-tab="lesson">Пара</button>
+    <button data-tab="grades">Оценки</button>
+    <button data-tab="orders">Заказы</button>
+    <button data-tab="explorer">Обозреватель</button>
+  </nav>
+
+  <main>
+    <!-- Студенты -->
+    <section data-tab="students">
+      <div class="card">
+        <div class="row" style="align-items:flex-start">
+          <div class="reg-qr" id="reg-qr"></div>
+          <div class="spacer">
+            <h2>Регистрация студентов</h2>
+            <p class="muted small">Студент сканирует QR, вводит имя и номер студенческого. Заявка появится ниже — подтвердите её, и в блокчейн уйдёт транзакция <span class="mono">RegisterStudent</span> с публичным ключом студента.</p>
+            <div class="mono" id="reg-url"></div>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Студенты и заявки</h2>
+        <div class="table-wrap"><table id="students"></table></div>
+      </div>
+    </section>
+
+    <!-- Пара -->
+    <section data-tab="lesson">
+      <div id="lesson-start" class="card">
+        <h2>Начать пару</h2>
+        <div class="row">
+          <select id="lesson-subject" style="max-width:320px"></select>
+          <button id="lesson-start-btn">Начать пару</button>
+        </div>
+        <div id="open-lessons"></div>
+      </div>
+      <div id="lesson-active" class="hidden">
+        <div class="lesson-grid">
+          <div>
+            <div class="qr-box" id="qr-box">
+              <div id="qr"></div>
+              <div class="code" id="qr-code"></div>
+              <div class="timer" id="qr-timer"></div>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <button class="secondary small" id="fullscreen">На весь экран</button>
+              <span class="small muted mono" id="qr-url" style="flex:1"></span>
+            </div>
+          </div>
+          <div class="card">
+            <h2 id="lesson-title"></h2>
+            <div id="checkins"></div>
+            <label for="manual-student">Добавить вручную (без подписи студента)</label>
+            <div class="row">
+              <select id="manual-student" style="flex:1"></select>
+              <button class="secondary" id="manual-add">Добавить</button>
+            </div>
+            <p></p>
+            <button class="big" id="lesson-close">Закрыть пару</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Оценки -->
+    <section data-tab="grades">
+      <div class="card">
+        <div class="row">
+          <h2 class="spacer" style="margin:0">Оценки</h2>
+          <select id="grades-subject" style="max-width:320px"></select>
+        </div>
+        <p class="muted small">Один балл = одна монета. Атт 1 и Атт 2 — 0–30, финал — 0–40. Каждую оценку можно поставить только один раз: исправление в демо не предусмотрено.</p>
+        <div class="table-wrap"><table id="grades"></table></div>
+      </div>
+    </section>
+
+    <!-- Заказы -->
+    <section data-tab="orders">
+      <div class="card">
+        <h2>Заказы</h2>
+        <p class="muted small">Покупки из блокчейна. Отметка «Выдано» хранится вне цепочки, на этом узле.</p>
+        <div class="table-wrap"><table id="orders"></table></div>
+      </div>
+    </section>
+
+    <!-- Обозреватель -->
+    <section data-tab="explorer">
+      <div id="explorer"></div>
+    </section>
+  </main>
+
+  <script type="module" src="/static/admin.js"></script>
+</body>
+</html>

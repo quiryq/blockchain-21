@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UniCoin · проверка подписи</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top"><h1>Проверка подписи на этом телефоне</h1></header>
+  <main class="narrow">
+    <div class="card">
+      <p class="muted small">
+        Страница создаёт временный ключ Ed25519 (он нигде не сохраняется), подписывает строку
+        и отправляет подпись на узел. Узел проверяет её тем же <span class="mono">ed25519-dalek</span>,
+        что и настоящие транзакции. Откройте эту страницу на телефоне перед демо.
+      </p>
+      <button class="big" id="run">Проверить</button>
+      <div id="out"></div>
+    </div>
+  </main>
+  <script type="module">
+    import { generateIdentity, sign } from '/static/crypto.js';
+    import { api, esc } from '/static/common.js';
+    const out = document.getElementById('out');
+    const line = (cls, text) => { out.insertAdjacentHTML('beforeend', `<div class="notice ${cls}">${esc(text)}</div>`); };
+    document.getElementById('run').addEventListener('click', async () => {
+      out.innerHTML = '';
+      line('', `Браузер: ${navigator.userAgent}`);
+      line(window.isSecureContext ? 'ok' : 'err', window.isSecureContext ? 'Защищённый контекст (HTTPS или localhost): да' : 'Страница открыта не по HTTPS: WebCrypto недоступен');
+      try {
+        const id = await generateIdentity();
+        line(id.kind === 'webcrypto' ? 'ok' : 'warn', id.kind === 'webcrypto'
+          ? 'Ключ создан через WebCrypto, секретная часть неизвлекаемая'
+          : 'Ed25519 в WebCrypto нет, ключ создан запасной библиотекой @noble/ed25519');
+        const message = `unicoin|selftest|${Date.now()}|${id.publicKey}`;
+        const signature = await sign(id, message);
+        const r = await api('/api/selftest', { method: 'POST', body: { public_key: id.publicKey, message, signature } });
+        line(r.ok ? 'ok' : 'err', r.ok ? 'Узел проверил подпись: всё работает' : 'Узел не принял подпись');
+      } catch (e) {
+        line('err', e.message);
+      }
+    });
+  </script>
+</body>
+</html>

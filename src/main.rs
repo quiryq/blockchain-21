@@ -1,93 +1,96 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 
-use blockchain::block::Block;
-use blockchain::node::{self, NodeConfig};
-use blockchain::storage::Storage;
-use blockchain::transaction::Transaction;
-use blockchain::validation::{validate_chain, validate_tx};
-use blockchain::wallet::{Wallet, is_valid_address};
-use blockchain::{DIFFICULTY, MINING_REWARD};
+use unicoin::block::Block;
+use unicoin::config::{ChainConfig, Genesis, Member, NodeConfig, Shop, Subject, read_json};
+use unicoin::keys::KeyPair;
+use unicoin::short;
+use unicoin::storage::{Storage, write_json};
+use unicoin::time::{format_timestamp, parse_date, unix_now};
+use unicoin::transaction::{Mark, Transaction, TxPayload};
+use unicoin::validation::validate_chain;
 
 #[derive(Parser)]
-#[command(name = "blockchain", version, about = "Учебный блокчейн: Proof of Work и подписанные переводы")]
+#[command(name = "unicoin", version, about = "UniCoin: демо-блокчейн для университета на Proof of Authority")]
 struct Cli {
-    /// Каталог, где лежат chain.json и mempool.json
-    #[arg(long, global = true, default_value = ".")]
-    data_dir: PathBuf,
-
-    /// Файл кошелька
-    #[arg(long, global = true, default_value = "wallet.json")]
-    wallet: PathBuf,
-
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Работа с кошельком
-    #[command(subcommand)]
-    Wallet(WalletCommand),
-    /// Узнать баланс (по умолчанию — своего кошелька)
-    Balance {
-        /// Адрес (публичный ключ в hex)
-        address: Option<String>,
-    },
-    /// Поставить перевод в очередь
-    Send {
-        /// Адрес получателя
-        to: String,
-        /// Сумма
-        amount: u64,
-    },
-    /// Добыть блок с переводами из очереди
-    Mine,
-    /// Работа с цепочкой
-    #[command(subcommand)]
-    Chain(ChainCommand),
-    /// Сетевой узел
-    #[command(subcommand)]
-    Node(NodeCommand),
-}
-
-#[derive(Subcommand)]
-enum WalletCommand {
-    /// Создать кошелёк
-    New {
-        /// Перезаписать существующий файл кошелька
+    /// Создать ключ валидатора или преподавателя
+    Keygen {
+        /// Имя владельца: «Деканат», «Школа», «Иванова И. И.»
+        #[arg(long)]
+        name: String,
+        /// Куда сохранить ключ
+        #[arg(long)]
+        out: PathBuf,
+        /// Перезаписать существующий файл
         #[arg(long)]
         force: bool,
     },
-    /// Показать адрес
-    Address,
-}
-
-#[derive(Subcommand)]
-enum ChainCommand {
-    /// Вывести цепочку
-    Show,
-    /// Проверить цепочку
-    Validate,
+    /// Собрать genesis.json из ключей (и shop.json рядом, если его нет)
+    Genesis {
+        /// Файлы ключей валидаторов, в порядке очереди слотов
+        #[arg(long = "validator", required = true)]
+        validators: Vec<PathBuf>,
+        /// Файлы ключей преподавателей
+        #[arg(long = "teacher")]
+        teachers: Vec<PathBuf>,
+        /// Предмет в виде id=Название, например pp1=PP1
+        #[arg(long = "subject", required = true)]
+        subjects: Vec<String>,
+        /// Первый день семестра, YYYY-MM-DD
+        #[arg(long)]
+        semester_start: String,
+        /// Длина слота, секунд
+        #[arg(long, default_value_t = 5)]
+        slot_seconds: u64,
+        /// Время старта сети (секунды Unix). По умолчанию — сейчас
+        #[arg(long)]
+        network_start: Option<u64>,
+        #[arg(long, default_value = "genesis.json")]
+        out: PathBuf,
+        /// Каталог магазина: создаётся с ценами из ТЗ, если файла нет
+        #[arg(long, default_value = "shop.json")]
+        shop: PathBuf,
+    },
+    /// Сетевой узел
+    #[command(subcommand)]
+    Node(NodeCommand),
+    /// Работа с цепочкой узла
+    #[command(subcommand)]
+    Chain(ChainCommand),
 }
 
 #[derive(Subcommand)]
 enum NodeCommand {
-    /// Запустить узел с HTTP API
+    /// Запустить узел
     Run {
-        /// Порт HTTP-сервера
         #[arg(long)]
-        port: u16,
-        /// Соседи через запятую: 127.0.0.1:3001,127.0.0.1:3002
-        #[arg(long, value_delimiter = ',')]
-        peers: Vec<String>,
-        /// Майнить блоки, награда — на адрес из --wallet
+        config: PathBuf,
+        /// Внешний HTTPS-адрес (например, туннеля cloudflared) для ссылок в QR
         #[arg(long)]
-        mine: bool,
+        public_url: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChainCommand {
+    /// Проверить chain.json узла от genesis до последнего блока
+    Validate {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Вывести цепочку узла
+    Show {
+        #[arg(long)]
+        config: PathBuf,
     },
 }
 
@@ -102,188 +105,155 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
-    let storage = Storage::new(&cli.data_dir);
     match cli.command {
-        Command::Wallet(WalletCommand::New { force }) => {
-            if cli.wallet.exists() && !force {
-                bail!(
-                    "{} уже существует; чтобы перезаписать его, добавьте --force",
-                    cli.wallet.display()
-                );
+        Command::Keygen { name, out, force } => {
+            if out.exists() && !force {
+                bail!("{} уже существует; чтобы перезаписать его, добавьте --force", out.display());
             }
-            let wallet = Wallet::generate();
-            wallet.save(&cli.wallet)?;
-            println!("Кошелёк сохранён в {}", cli.wallet.display());
-            println!("Адрес: {}", wallet.address());
+            let key = KeyPair::generate(&name);
+            key.save(&out)?;
+            println!("Ключ «{name}» сохранён в {}", out.display());
+            println!("Публичный ключ: {}", key.public_key());
         }
 
-        Command::Wallet(WalletCommand::Address) => {
-            println!("{}", Wallet::load(&cli.wallet)?.address());
-        }
-
-        Command::Balance { address } => {
-            let address = match address {
-                Some(a) => a,
-                None => Wallet::load(&cli.wallet)?.address(),
+        Command::Genesis {
+            validators,
+            teachers,
+            subjects,
+            semester_start,
+            slot_seconds,
+            network_start,
+            out,
+            shop,
+        } => {
+            let members = |paths: &[PathBuf]| -> anyhow::Result<Vec<Member>> {
+                paths
+                    .iter()
+                    .map(|p| {
+                        let key = KeyPair::load(p)?;
+                        Ok(Member {
+                            name: key.name().to_owned(),
+                            public_key: key.public_key(),
+                        })
+                    })
+                    .collect()
             };
-            if !is_valid_address(&address) {
-                bail!("неверный адрес: ожидается публичный ключ Ed25519, 64 hex-символа");
+            let subjects = subjects
+                .iter()
+                .map(|s| {
+                    let (id, name) = s.split_once('=').context("предмет задаётся как id=Название")?;
+                    Ok(Subject {
+                        id: id.trim().to_owned(),
+                        name: name.trim().to_owned(),
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            if parse_date(&semester_start).is_none() {
+                bail!("--semester-start: ожидается дата YYYY-MM-DD");
             }
-            let chain = storage.load_chain(DIFFICULTY)?;
-            let account = chain.account(&address);
-            println!("Адрес:  {address}");
-            println!("Баланс: {} монет", account.balance);
-            let queue = storage.load_mempool()?;
-            let pending = chain.pending_state(&queue).get(&address).copied().unwrap_or_default();
-            if pending.balance != account.balance {
-                println!("С учётом очереди переводов: {} монет", pending.balance);
-            }
-        }
-
-        Command::Send { to, amount } => {
-            if !is_valid_address(&to) {
-                bail!("неверный адрес получателя: ожидается публичный ключ Ed25519, 64 hex-символа");
-            }
-            let wallet = Wallet::load(&cli.wallet)?;
-            let chain = storage.load_chain(DIFFICULTY)?;
-            let mut queue = storage.load_mempool()?;
-
-            // nonce и баланс считаем с учётом переводов, которые уже ждут в очереди.
-            let state = chain.pending_state(&queue);
-            let from = wallet.address();
-            let nonce = state.get(&from).map_or(0, |a| a.nonce) + 1;
-            let tx = wallet.transfer(&to, amount, nonce);
-            validate_tx(&tx, &state).map_err(|e| anyhow!("перевод отклонён: {e}"))?;
-
-            queue.push(tx);
-            storage.save_mempool(&queue)?;
-            println!(
-                "Перевод {amount} монет → {} поставлен в очередь (nonce {nonce}). В очереди: {}",
-                short(&to),
-                queue.len()
-            );
-        }
-
-        Command::Mine => {
-            let wallet = Wallet::load(&cli.wallet)?;
-            let mut chain = storage.load_chain(DIFFICULTY)?;
-            let mut queue = storage.load_mempool()?;
-            println!(
-                "Майнинг блока #{} (сложность {}, переводов в очереди: {})...",
-                chain.tip().index + 1,
-                chain.difficulty(),
-                queue.len()
-            );
-            let started = Instant::now();
-            let mined = chain.mine_block(&wallet.address(), &mut queue);
-            storage.save_chain(&chain)?;
-            storage.save_mempool(&queue)?;
-
-            for (tx, error) in &mined.rejected {
-                println!("  отклонён: {} — {error}", describe_tx(tx));
-            }
-            let block = &mined.block;
-            println!(
-                "Блок #{} добыт за {:.1} с: nonce {}, hash {}",
-                block.index,
-                started.elapsed().as_secs_f64(),
-                block.nonce,
-                block.hash
-            );
-            println!(
-                "Переводов в блоке: {}, награда {MINING_REWARD} монет → {}",
-                block.transactions.len() - 1,
-                short(&wallet.address())
-            );
-        }
-
-        Command::Chain(ChainCommand::Show) => {
-            let blocks = match storage.read_blocks()? {
-                Some(blocks) => blocks,
-                None => vec![Block::genesis()],
+            // Старт сети выравниваем по границе слота: так номера слотов
+            // в обозревателе получаются аккуратными.
+            let start = network_start.unwrap_or_else(|| unix_now() / slot_seconds.max(1) * slot_seconds.max(1));
+            let genesis = Genesis {
+                network_start: start,
+                slot_seconds,
+                validators: members(&validators)?,
+                teachers: members(&teachers)?,
+                subjects,
+                semester_start,
             };
-            print_chain(&blocks);
+            if !shop.exists() {
+                write_json(&shop, &Shop::default_catalog())?;
+                println!("Каталог магазина записан в {}", shop.display());
+            }
+            ChainConfig::new(genesis.clone(), read_json(&shop)?)?;
+            write_json(&out, &genesis)?;
+            println!("genesis записан в {}", out.display());
+            println!("Старт сети: {}, слот {} с", format_timestamp(start), slot_seconds);
+            let order: Vec<_> = genesis.validators.iter().map(|v| v.name.as_str()).collect();
+            println!("Очередь валидаторов: {}", order.join(" → "));
         }
 
-        Command::Chain(ChainCommand::Validate) => {
-            let Some(blocks) = storage.read_blocks()? else {
-                bail!("{} не найден", storage.chain_path().display());
-            };
-            validate_chain(&blocks, DIFFICULTY)?;
-            println!("Цепочка корректна: блоков {}", blocks.len());
-        }
-
-        Command::Node(NodeCommand::Run { port, peers, mine }) => {
-            let miner = if mine { Some(Wallet::load(&cli.wallet)?.address()) } else { None };
+        Command::Node(NodeCommand::Run { config, public_url }) => {
+            let mut config = NodeConfig::load(&config)?;
+            if let Some(url) = public_url {
+                config.public_url = Some(url.trim_end_matches('/').to_owned());
+            }
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(node::run(NodeConfig {
-                port,
-                peers,
-                storage,
-                miner,
-                difficulty: DIFFICULTY,
-            }))?;
+            runtime.block_on(unicoin::node::run(config))?;
+        }
+
+        Command::Chain(ChainCommand::Validate { config }) => {
+            let (chain_config, blocks) = load_node_chain(&config)?;
+            let state = validate_chain(&blocks, &chain_config, unix_now())?;
+            println!("Цепочка корректна: блоков {}, студентов {}", blocks.len(), state.students.len());
+        }
+
+        Command::Chain(ChainCommand::Show { config }) => {
+            let (chain_config, blocks) = load_node_chain(&config)?;
+            for block in &blocks {
+                print_block(block, &chain_config);
+            }
         }
     }
     Ok(())
 }
 
-fn print_chain(blocks: &[Block]) {
-    for block in blocks {
-        println!("Блок #{}", block.index);
-        println!("  время:     {}", format_timestamp(block.timestamp));
-        println!("  prev_hash: {}", block.prev_hash);
-        println!("  hash:      {}", block.hash);
-        println!("  nonce:     {}", block.nonce);
-        if block.transactions.is_empty() {
-            println!("  транзакций нет");
-        }
-        for tx in &block.transactions {
-            println!("  - {}", describe_tx(tx));
-        }
-        println!();
-    }
+fn load_node_chain(config_path: &Path) -> anyhow::Result<(ChainConfig, Vec<Block>)> {
+    let config = NodeConfig::load(config_path)?;
+    let chain_config = ChainConfig::load(&config.genesis, &config.shop)?;
+    let storage = Storage::new(&config.data_dir);
+    let Some(blocks) = storage.read_blocks()? else {
+        bail!("{} не найден", storage.chain_path().display());
+    };
+    Ok((chain_config, blocks))
 }
 
-fn describe_tx(tx: &Transaction) -> String {
-    match &tx.from {
-        None => format!("coinbase → {}: {} монет", short(&tx.to), tx.amount),
-        Some(from) => format!(
-            "{} → {}: {} монет (nonce {})",
-            short(from),
-            short(&tx.to),
-            tx.amount,
-            tx.nonce
+fn print_block(block: &Block, config: &ChainConfig) {
+    let signer = if block.index == 0 {
+        "genesis".to_owned()
+    } else {
+        config
+            .validator(&block.validator)
+            .map_or_else(|| short(&block.validator), |m| m.name.clone())
+    };
+    println!("Блок #{} · слот {} · {} · {signer}", block.index, block.slot, format_timestamp(block.timestamp));
+    println!("  hash:      {}", block.hash);
+    println!("  prev_hash: {}", block.prev_hash);
+    for tx in &block.transactions {
+        println!("  - {}", describe_tx(tx, config));
+    }
+    println!();
+}
+
+fn describe_tx(tx: &Transaction, config: &ChainConfig) -> String {
+    match &tx.payload {
+        TxPayload::RegisterStudent { student } => format!("RegisterStudent {}", short(student)),
+        TxPayload::Attendance {
+            subject, date, entries, ..
+        } => {
+            let manual = entries.iter().filter(|e| e.mark == Mark::Manual).count();
+            format!(
+                "Attendance {} {date}: {} студ. (вручную {manual})",
+                config.subject_name(subject),
+                entries.len()
+            )
+        }
+        TxPayload::Grade {
+            student,
+            subject,
+            part,
+            points,
+        } => format!(
+            "Grade {} {} {}: {points}",
+            short(student),
+            config.subject_name(subject),
+            part.as_str()
+        ),
+        TxPayload::Purchase { item, price, nonce } => format!(
+            "Purchase {} {}: {price} монет (nonce {nonce})",
+            short(&tx.signer),
+            config.item_name(item)
         ),
     }
-}
-
-/// Сокращает длинный адрес до `abcd1234…ef01`.
-fn short(address: &str) -> String {
-    if address.len() > 16 && address.is_ascii() {
-        format!("{}…{}", &address[..8], &address[address.len() - 4..])
-    } else {
-        address.to_owned()
-    }
-}
-
-/// Секунды Unix → `YYYY-MM-DD HH:MM:SS UTC` (алгоритм days-from-civil наоборот).
-fn format_timestamp(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
 }

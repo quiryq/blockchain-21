@@ -1,15 +1,21 @@
 [package]
-name = "blockchain"
-version = "0.1.0"
+name = "unicoin"
+version = "0.2.0"
 edition = "2024"
-description = "Учебный блокчейн на Rust: Proof of Work, подписанные переводы, CLI и узлы по HTTP"
+description = "UniCoin: демо-блокчейн для университета на Proof of Authority"
+
+[[bin]]
+name = "unicoin"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
@@ -17,14 +23,7 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+toml = "0.9"
 
 [dev-dependencies]
 tempfile = "3"
-
-# В отладочной сборке зависимости (в первую очередь sha2) всё равно собираем
-# с оптимизациями, иначе майнинг в `cargo run` и `cargo test` заметно тормозит.
-[profile.dev]
-opt-level = 1
-
-[profile.dev.package."*"]
-opt-level = 3
