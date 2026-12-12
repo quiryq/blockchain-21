@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UniCoin · проверка транскрипта</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>Проверка транскрипта</h1>
+    <span class="sub">UniCoin · сверка с блокчейном</span>
+  </header>
+  <main class="narrow">
+    <div class="card" id="verdict"><p class="muted">Проверяю…</p></div>
+    <div class="card hidden" id="details"></div>
+    <p class="small muted" id="check"></p>
+  </main>
+  <script type="module">
+    import { api, esc, short, fmtTime, renderTranscript, anchorBadge } from '/static/common.js';
+    const params = new URLSearchParams(location.search);
+    const s = params.get('s') || '';
+    const h = params.get('h') || '';
+    const verdict = document.getElementById('verdict');
+    const details = document.getElementById('details');
+    try {
+      const r = await api(`/api/verify?s=${encodeURIComponent(s)}&h=${encodeURIComponent(h)}`);
+      document.getElementById('check').textContent =
+        `Проверил узел «${r.check.node}» по своей копии цепочки (блоков: ${r.check.height + 1}), ${fmtTime(r.check.checked_at)}.`;
+      if (r.status === 'unknown') {
+        verdict.innerHTML = '<div class="notice err">Студента с таким ключом в блокчейне нет. Ссылка неверная.</div>';
+      } else if (r.status === 'changed') {
+        verdict.innerHTML = `<div class="notice warn"><b>Транскрипт по этой ссылке больше не совпадает с блокчейном.</b><br>
+          Данные изменились после того, как ссылку выдали: например, появилась новая оценка. Попросите у студента свежий QR.</div>
+          ${r.anchor && !r.anchor.matches ? `<p>${anchorBadge(r.anchor)}</p>` : ''}`;
+      } else {
+        const t = r.transcript;
+        const ok = t.anchor && t.anchor.matches;
+        verdict.innerHTML = `
+          <div class="notice ${ok ? 'ok' : 'warn'}"><b>${ok ? 'Транскрипт подлинный.' : 'Оценки подлинные, но профиль не подтверждён.'}</b><br>
+          Оценки текущего семестра взяты из блокчейна, где каждую подписал преподаватель.
+          ${ok ? `ЕНТ и прошлые семестры совпадают с хешем, записанным в блоке #${t.anchor.block ?? '…'}.`
+               : 'ЕНТ и прошлые семестры не совпадают с записью в блокчейне или ещё не записаны.'}</div>
+          <h2 style="margin-top:12px">${esc(t.name || 'Без имени')}</h2>
+          <p class="small muted">Студенческий: ${esc(t.student_id || '—')} · ключ <span class="mono">${short(t.student)}</span></p>`;
+        details.innerHTML = renderTranscript(t);
+        details.classList.remove('hidden');
+      }
+    } catch (e) {
+      verdict.innerHTML = `<div class="notice err">${esc(e.message)}</div>`;
+    }
+  </script>
+</body>
+</html>

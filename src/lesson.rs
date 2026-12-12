@@ -27,6 +27,49 @@ pub enum CheckinError {
     AlreadyCheckedIn,
     #[error("этого студента нет в списке")]
     NotInList,
+    #[error("на этой паре нужна геопозиция: разрешите браузеру доступ к ней и отметьтесь ещё раз")]
+    LocationRequired,
+    #[error("вы далеко от аудитории: {distance} м (допустимо до {allowed} м)")]
+    TooFar { distance: u32, allowed: u32 },
+}
+
+/// Координаты устройства и их точность в метрах (как отдаёт браузер).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GeoPoint {
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub accuracy: f64,
+}
+
+/// Зона пары: центр (обычно ноутбук преподавателя) и радиус.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Geofence {
+    pub center: GeoPoint,
+    pub radius: f64,
+}
+
+/// Точность координат больше этого не учитывается: иначе грубая оценка
+/// по сотовым вышкам «дотягивалась» бы до любой точки города.
+const MAX_ACCURACY_ALLOWANCE: f64 = 300.0;
+
+impl Geofence {
+    /// Сколько метров допускается с учётом погрешности обоих устройств.
+    pub fn allowed(&self, point: &GeoPoint) -> f64 {
+        self.radius
+            + self.center.accuracy.clamp(0.0, MAX_ACCURACY_ALLOWANCE)
+            + point.accuracy.clamp(0.0, MAX_ACCURACY_ALLOWANCE)
+    }
+}
+
+/// Расстояние по поверхности Земли в метрах (формула гаверсинусов).
+pub fn distance_m(a: &GeoPoint, b: &GeoPoint) -> f64 {
+    let r = 6_371_000.0_f64;
+    let (la1, la2) = (a.lat.to_radians(), b.lat.to_radians());
+    let dla = (b.lat - a.lat).to_radians();
+    let dlo = (b.lon - a.lon).to_radians();
+    let h = (dla / 2.0).sin().powi(2) + la1.cos() * la2.cos() * (dlo / 2.0).sin().powi(2);
+    2.0 * r * h.sqrt().asin()
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +77,8 @@ pub struct Checkin {
     pub student: String,
     pub mark: Mark,
     pub at: u64,
+    /// Расстояние до центра зоны, если на паре проверялась геопозиция.
+    pub distance: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +91,8 @@ pub struct Lesson {
     prev_code: Option<String>,
     code_since: u64,
     pub checkins: Vec<Checkin>,
+    /// Если задана, отметиться можно только рядом с аудиторией.
+    pub geofence: Option<Geofence>,
 }
 
 impl Lesson {
@@ -60,6 +107,7 @@ impl Lesson {
             prev_code: None,
             code_since: now,
             checkins: Vec::new(),
+            geofence: None,
         }
     }
 
@@ -93,13 +141,36 @@ impl Lesson {
     }
 
     /// Отметка студента по QR. Подпись и регистрацию проверяет вызывающий.
-    pub fn checkin(&mut self, student: &str, code: &str, signature: &str, now: u64) -> Result<(), CheckinError> {
+    /// Если у пары есть зона, телефон должен прислать координаты внутри неё.
+    pub fn checkin(
+        &mut self,
+        student: &str,
+        code: &str,
+        signature: &str,
+        location: Option<GeoPoint>,
+        now: u64,
+    ) -> Result<(), CheckinError> {
         if !self.code_is_fresh(code, now) {
             return Err(CheckinError::StaleCode);
         }
         if self.contains(student) {
             return Err(CheckinError::AlreadyCheckedIn);
         }
+        let distance = match self.geofence {
+            None => None,
+            Some(zone) => {
+                let point = location.ok_or(CheckinError::LocationRequired)?;
+                let distance = distance_m(&zone.center, &point);
+                let allowed = zone.allowed(&point);
+                if distance > allowed {
+                    return Err(CheckinError::TooFar {
+                        distance: distance.round() as u32,
+                        allowed: allowed.round() as u32,
+                    });
+                }
+                Some(distance)
+            }
+        };
         self.checkins.push(Checkin {
             student: student.to_owned(),
             mark: Mark::Signed {
@@ -107,6 +178,7 @@ impl Lesson {
                 signature: signature.to_owned(),
             },
             at: now,
+            distance,
         });
         Ok(())
     }
@@ -120,6 +192,7 @@ impl Lesson {
             student: student.to_owned(),
             mark: Mark::Manual,
             at: now,
+            distance: None,
         });
         Ok(())
     }
@@ -196,7 +269,7 @@ mod tests {
         let mut lesson = Lesson::new("math", T0);
         let (old, _) = lesson.current_code(T0);
         assert_eq!(
-            lesson.checkin("s", &old, "sig", T0 + 2 * CODE_PERIOD + 1),
+            lesson.checkin("s", &old, "sig", None, T0 + 2 * CODE_PERIOD + 1),
             Err(CheckinError::StaleCode)
         );
         // После долгой паузы не действует и «предыдущий» код.
@@ -210,8 +283,8 @@ mod tests {
     fn student_checks_in_once() {
         let mut lesson = Lesson::new("math", T0);
         let (code, _) = lesson.current_code(T0);
-        assert_eq!(lesson.checkin("s", &code, "sig", T0 + 1), Ok(()));
-        assert_eq!(lesson.checkin("s", &code, "sig", T0 + 2), Err(CheckinError::AlreadyCheckedIn));
+        assert_eq!(lesson.checkin("s", &code, "sig", None, T0 + 1), Ok(()));
+        assert_eq!(lesson.checkin("s", &code, "sig", None, T0 + 2), Err(CheckinError::AlreadyCheckedIn));
         assert_eq!(lesson.add_manual("s", T0 + 3), Err(CheckinError::AlreadyCheckedIn));
     }
 
@@ -226,5 +299,38 @@ mod tests {
             panic!("ожидалась Attendance")
         };
         assert_eq!(entries, vec![AttendanceEntry { student: "b".into(), mark: Mark::Manual }]);
+    }
+
+    // КБТУ, ул. Толе би 59, и точки рядом.
+    const KBTU: GeoPoint = GeoPoint { lat: 43.2552, lon: 76.9433, accuracy: 20.0 };
+
+    #[test]
+    fn distance_is_reasonable() {
+        // ~0.001° широты ≈ 111 м.
+        let north = GeoPoint { lat: KBTU.lat + 0.001, ..KBTU };
+        let d = distance_m(&KBTU, &north);
+        assert!((105.0..118.0).contains(&d), "{d}");
+    }
+
+    #[test]
+    fn geofence_accepts_near_and_rejects_far() {
+        let mut lesson = Lesson::new("math", T0);
+        lesson.geofence = Some(Geofence { center: KBTU, radius: 100.0 });
+        let (code, _) = lesson.current_code(T0);
+        // Без координат на такой паре не отметиться.
+        assert_eq!(lesson.checkin("a", &code, "sig", None, T0), Err(CheckinError::LocationRequired));
+        // Рядом (≈55 м) — можно, расстояние запоминается.
+        let near = GeoPoint { lat: KBTU.lat + 0.0005, ..KBTU };
+        assert_eq!(lesson.checkin("a", &code, "sig", Some(near), T0), Ok(()));
+        assert!(lesson.checkins[0].distance.unwrap() < 60.0);
+        // Другой конец города (≈5 км) — нельзя.
+        let far = GeoPoint { lat: KBTU.lat + 0.045, ..KBTU };
+        assert!(matches!(
+            lesson.checkin("b", &code, "sig", Some(far), T0),
+            Err(CheckinError::TooFar { allowed: 140, .. })
+        ));
+        // Огромная погрешность не растягивает зону до бесконечности.
+        let vague = GeoPoint { accuracy: 50_000.0, ..far };
+        assert!(matches!(lesson.checkin("b", &code, "sig", Some(vague), T0), Err(CheckinError::TooFar { .. })));
     }
 }

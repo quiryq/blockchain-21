@@ -15,7 +15,11 @@
     <button data-tab="students">Студенты</button>
     <button data-tab="lesson">Пара</button>
     <button data-tab="grades">Оценки</button>
+    <button data-tab="assignments">Задания</button>
     <button data-tab="orders">Заказы</button>
+    <button data-tab="parking">Парковка</button>
+    <button data-tab="dean">Деканат</button>
+    <button data-tab="stats">Статистика</button>
     <button data-tab="explorer">Обозреватель</button>
   </nav>
 
@@ -36,6 +40,19 @@
         <h2>Студенты и заявки</h2>
         <div class="table-wrap"><table id="students"></table></div>
       </div>
+      <div class="card hidden" id="profile-card">
+        <div class="row"><h2 class="spacer" style="margin:0" id="profile-title">Профиль</h2><button class="secondary small" id="profile-close">Закрыть</button></div>
+        <p class="muted small">Эти данные хранятся только на этом узле, вне блокчейна. В блокчейн при сохранении уходит их хеш (транзакция ProfileAnchor): если кто-то изменит данные в файле, транскрипт покажет, что они не совпадают с записью.</p>
+        <div class="row" style="align-items:flex-end">
+          <div style="flex:1; min-width:160px"><label for="profile-group">Группа</label><input id="profile-group" maxlength="40" placeholder="IS-23"></div>
+          <div style="width:160px"><label for="profile-ent">Баллы ЕНТ (0–140)</label><input id="profile-ent" type="number" min="0" max="140"></div>
+        </div>
+        <label for="profile-past">Прошлые семестры: строки «семестр;предмет;кредиты;баллы» (можно вставить из Excel или CSV)</label>
+        <textarea id="profile-past" rows="6" style="width:100%; font: 14px ui-monospace, Consolas, monospace; padding:9px 11px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text)" placeholder="2025 осень;Calculus 1;5;87&#10;2025 осень;Physics 1;5;74"></textarea>
+        <p></p>
+        <button id="profile-save">Сохранить и записать хеш в блокчейн</button>
+        <div id="profile-transcript" style="margin-top:16px"></div>
+      </div>
     </section>
 
     <!-- Пара -->
@@ -44,8 +61,17 @@
         <h2>Начать пару</h2>
         <div class="row">
           <select id="lesson-subject" style="max-width:320px"></select>
+          <select id="lesson-geo" style="max-width:260px" title="Отметиться можно только рядом с аудиторией">
+            <option value="0">Без проверки геопозиции</option>
+            <option value="100">Геопозиция: 100 м</option>
+            <option value="300">Геопозиция: 300 м</option>
+            <option value="1000">Геопозиция: 1 км</option>
+          </select>
           <button id="lesson-start-btn">Начать пару</button>
+          <span class="spacer"></span>
+          <a href="/api/admin/export/attendance.csv" download><button class="secondary small" type="button">Экспорт посещаемости (CSV)</button></a>
         </div>
+        <p class="small muted" id="my-subjects"></p>
         <div id="open-lessons"></div>
       </div>
       <div id="lesson-active" class="hidden">
@@ -82,8 +108,9 @@
         <div class="row">
           <h2 class="spacer" style="margin:0">Оценки</h2>
           <select id="grades-subject" style="max-width:320px"></select>
+          <a href="/api/admin/export/grades.csv" download><button class="secondary small" type="button">Экспорт оценок (CSV)</button></a>
         </div>
-        <p class="muted small">Один балл = одна монета. Атт 1 и Атт 2 — 0–30, финал — 0–40. Каждую оценку можно поставить только один раз: исправление в демо не предусмотрено.</p>
+        <p class="muted small">Один балл = одна монета. Атт 1 и Атт 2 — 0–30, финал — 0–40. Оценку ставят один раз; исправить её можно кнопкой «Исправить» — исправление попадёт в блокчейн, только когда его одобрит учебная часть деканата.</p>
         <div class="table-wrap"><table id="grades"></table></div>
       </div>
     </section>
@@ -94,6 +121,64 @@
         <h2>Заказы</h2>
         <p class="muted small">Покупки из блокчейна. Отметка «Выдано» хранится вне цепочки, на этом узле.</p>
         <div class="table-wrap"><table id="orders"></table></div>
+      </div>
+    </section>
+
+    <!-- Задания -->
+    <section data-tab="assignments">
+      <div class="card">
+        <h2>Новое задание</h2>
+        <form class="row" id="assignment-form" style="align-items:flex-end">
+          <div style="width:180px"><label for="assignment-subject">Предмет</label><select id="assignment-subject"></select></div>
+          <div style="flex:1; min-width:200px"><label for="assignment-title">Название</label><input id="assignment-title" maxlength="120" placeholder="Лабораторная 1: сортировки" required></div>
+          <div style="width:230px"><label for="assignment-deadline">Дедлайн</label><input id="assignment-deadline" type="datetime-local" required></div>
+          <button type="submit">Создать</button>
+        </form>
+        <p class="muted small">Студент сдаёт с телефона: телефон считает SHA-256 файла, и в блок уходит только хеш со временем блока. Сам файл студент присылает как обычно (почта, Teams); здесь можно проверить, что он тот же и сдан вовремя.</p>
+      </div>
+      <div class="card">
+        <h2>Проверить присланный файл</h2>
+        <div class="row">
+          <select id="check-assignment" style="max-width:320px"></select>
+          <input type="file" id="check-file" style="max-width:320px">
+        </div>
+        <div id="check-result"></div>
+      </div>
+      <div id="assignments"></div>
+    </section>
+
+    <!-- Деканат -->
+    <section data-tab="dean">
+      <div class="card">
+        <h2>Исправления оценок — ждут одобрения</h2>
+        <p class="muted small" id="dean-note"></p>
+        <div class="table-wrap"><table id="correction-requests"></table></div>
+      </div>
+      <div class="card">
+        <h2>История исправлений в блокчейне</h2>
+        <div class="table-wrap"><table id="correction-history"></table></div>
+      </div>
+    </section>
+
+    <!-- Статистика -->
+    <section data-tab="stats">
+      <div id="stats"></div>
+    </section>
+
+    <!-- Парковка -->
+    <section data-tab="parking">
+      <div class="card">
+        <h2>Проверить машину</h2>
+        <form class="row" id="plate-form">
+          <input id="plate-check" placeholder="Госномер, например 123ABC02" style="max-width:320px; text-transform:uppercase">
+          <button type="submit">Проверить</button>
+        </form>
+        <div id="plate-result"></div>
+      </div>
+      <div class="card">
+        <h2>Оплаты парковки</h2>
+        <p class="muted small">Студенты платят монетами с телефона. Госномера хранятся только на этом узле, в блокчейне — факт оплаты и сумма.</p>
+        <div class="table-wrap"><table id="parking"></table></div>
       </div>
     </section>
 

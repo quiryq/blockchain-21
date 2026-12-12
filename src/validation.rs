@@ -9,9 +9,11 @@ use crate::block::Block;
 use crate::config::{ChainConfig, is_valid_id};
 use crate::keys::{is_valid_public_key, verify_signature};
 use crate::short;
-use crate::state::{Location, State};
+use crate::state::{Location, State, StudentState};
 use crate::time::parse_date;
-use crate::transaction::{Mark, SemesterPart, Transaction, TxPayload, checkin_message, is_valid_code};
+use crate::transaction::{
+    Mark, SemesterPart, Transaction, TxPayload, checkin_message, correction_message, is_hex_hash, is_valid_code,
+};
 use crate::MAX_CLOCK_DRIFT;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -20,8 +22,12 @@ pub enum TxError {
     InvalidSignature,
     #[error("{kind} может подписать только преподаватель")]
     NotTeacher { kind: &'static str },
-    #[error("покупку может подписать только зарегистрированный студент")]
+    #[error("предмет «{0}» ведёт другой преподаватель")]
+    NotTeacherOfSubject(String),
+    #[error("тратить монеты может только зарегистрированный студент")]
     NotStudent,
+    #[error("парковку можно оплатить на {allowed} ч, а не на {got}")]
+    InvalidParkingHours { got: u32, allowed: String },
     #[error("неверный публичный ключ студента")]
     InvalidStudentKey,
     #[error("студент уже зарегистрирован")]
@@ -52,6 +58,36 @@ pub enum TxError {
     InsufficientFunds { balance: u64, price: u64 },
     #[error("неверный nonce покупки: ожидался {expected}, получен {got}")]
     InvalidNonce { expected: u64, got: u64 },
+    #[error("неверная версия профиля: ожидалась {expected}, получена {got}")]
+    InvalidProfileVersion { expected: u64, got: u64 },
+    #[error("товар «{0}» закончился")]
+    OutOfStock(String),
+    #[error("ключ перенесён на новый телефон и больше не используется")]
+    KeyMigrated,
+    #[error("{kind} может подписать только учебная часть деканата")]
+    NotDean { kind: &'static str },
+    #[error("{kind} может подписать только преподаватель или учебная часть")]
+    NotTeacherOrDean { kind: &'static str },
+    #[error("оценка за «{part}» ещё не поставлена — исправлять нечего")]
+    GradeNotSet { part: &'static str },
+    #[error("оценка уже другая: сейчас стоит {current}, а исправление рассчитано на старое значение")]
+    StaleCorrection { current: u32 },
+    #[error("новая оценка совпадает со старой")]
+    GradeUnchanged,
+    #[error("неверный номер исправления: ожидался {expected}, получен {got}")]
+    InvalidRevision { expected: u32, got: u32 },
+    #[error("укажите причину исправления (до 200 символов)")]
+    InvalidReason,
+    #[error("подпись преподавателя под исправлением недействительна")]
+    InvalidTeacherSignature,
+    #[error("задания {0} нет")]
+    UnknownAssignment(String),
+    #[error("задание {0} уже создано")]
+    DuplicateAssignment(String),
+    #[error("название задания — от 1 до 120 символов")]
+    InvalidTitle,
+    #[error("этот файл по этому заданию уже сдан")]
+    DuplicateSubmission,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -121,6 +157,9 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
             if state.is_registered(student) {
                 return Err(TxError::AlreadyRegistered);
             }
+            if state.migrations.contains_key(student) {
+                return Err(TxError::KeyMigrated);
+            }
         }
 
         TxPayload::Attendance {
@@ -135,6 +174,9 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
             }
             if config.subject(subject).is_none() {
                 return Err(TxError::UnknownSubject(subject.clone()));
+            }
+            if !config.teaches(&tx.signer, subject) {
+                return Err(TxError::NotTeacherOfSubject(config.subject_name(subject).to_owned()));
             }
             if parse_date(date).is_none() {
                 return Err(TxError::InvalidField("date"));
@@ -174,6 +216,9 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
             if config.subject(subject).is_none() {
                 return Err(TxError::UnknownSubject(subject.clone()));
             }
+            if !config.teaches(&tx.signer, subject) {
+                return Err(TxError::NotTeacherOfSubject(config.subject_name(subject).to_owned()));
+            }
             check_points(*part, *points)?;
             let already = state
                 .student(student)
@@ -184,9 +229,7 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
         }
 
         TxPayload::Purchase { item, price, nonce } => {
-            let Some(student) = state.student(&tx.signer) else {
-                return Err(TxError::NotStudent);
-            };
+            let student = spender(tx, state)?;
             let Some(catalog) = config.item(item) else {
                 return Err(TxError::UnknownItem(item.clone()));
             };
@@ -196,17 +239,175 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
                     got: *price,
                 });
             }
-            let expected = student.nonce + 1;
-            if *nonce != expected {
-                return Err(TxError::InvalidNonce { expected, got: *nonce });
+            if let Some(stock) = catalog.stock
+                && state.sold.get(item).copied().unwrap_or(0) >= stock
+            {
+                return Err(TxError::OutOfStock(catalog.name.clone()));
             }
-            if student.balance < *price {
-                return Err(TxError::InsufficientFunds {
-                    balance: student.balance,
-                    price: *price,
+            check_nonce_and_balance(student, *nonce, *price)?;
+        }
+
+        TxPayload::Parking { hours, price, nonce } => {
+            let student = spender(tx, state)?;
+            let tariff = config.parking();
+            if !tariff.hours.contains(hours) {
+                let allowed: Vec<String> = tariff.hours.iter().map(u32::to_string).collect();
+                return Err(TxError::InvalidParkingHours {
+                    got: *hours,
+                    allowed: allowed.join(", "),
                 });
             }
+            let expected = u64::from(*hours) * tariff.price_per_hour;
+            if *price != expected {
+                return Err(TxError::PriceMismatch { expected, got: *price });
+            }
+            check_nonce_and_balance(student, *nonce, *price)?;
         }
+
+        TxPayload::ProfileAnchor {
+            student,
+            profile_hash,
+            version,
+        } => {
+            require_teacher()?;
+            require_student(student)?;
+            let is_hash = profile_hash.len() == 64
+                && profile_hash.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+            if !is_hash {
+                return Err(TxError::InvalidField("profile_hash"));
+            }
+            let expected = state
+                .student(student)
+                .and_then(|s| s.profile_anchor.as_ref())
+                .map_or(1, |a| a.version + 1);
+            if *version != expected {
+                return Err(TxError::InvalidProfileVersion { expected, got: *version });
+            }
+        }
+
+        TxPayload::GradeCorrection {
+            student,
+            subject,
+            part,
+            old_points,
+            new_points,
+            revision,
+            reason,
+            teacher,
+            teacher_signature,
+        } => {
+            if !config.is_dean(&tx.signer) {
+                return Err(TxError::NotDean { kind: tx.kind() });
+            }
+            require_student(student)?;
+            if config.subject(subject).is_none() {
+                return Err(TxError::UnknownSubject(subject.clone()));
+            }
+            if !config.teaches(teacher, subject) {
+                return Err(TxError::NotTeacherOfSubject(config.subject_name(subject).to_owned()));
+            }
+            let s = state.student(student).expect("проверено выше");
+            let Some(current) = s.grades.get(&(subject.clone(), *part)).copied() else {
+                return Err(TxError::GradeNotSet { part: part.label() });
+            };
+            if current != *old_points {
+                return Err(TxError::StaleCorrection { current });
+            }
+            check_points(*part, *new_points)?;
+            if new_points == old_points {
+                return Err(TxError::GradeUnchanged);
+            }
+            let expected = s.corrections.get(&(subject.clone(), *part)).copied().unwrap_or(0) + 1;
+            if *revision != expected {
+                return Err(TxError::InvalidRevision { expected, got: *revision });
+            }
+            if reason.trim().is_empty() || reason.chars().count() > 200 {
+                return Err(TxError::InvalidReason);
+            }
+            let message =
+                correction_message(student, subject, *part, *old_points, *new_points, *revision, reason, teacher);
+            if !verify_signature(teacher, message.as_bytes(), teacher_signature) {
+                return Err(TxError::InvalidTeacherSignature);
+            }
+        }
+
+        TxPayload::Assignment {
+            id,
+            subject,
+            title,
+            deadline: _,
+        } => {
+            require_teacher()?;
+            if !is_valid_id(id) {
+                return Err(TxError::InvalidField("id"));
+            }
+            if config.subject(subject).is_none() {
+                return Err(TxError::UnknownSubject(subject.clone()));
+            }
+            if !config.teaches(&tx.signer, subject) {
+                return Err(TxError::NotTeacherOfSubject(config.subject_name(subject).to_owned()));
+            }
+            if title.trim().is_empty() || title.chars().count() > 120 {
+                return Err(TxError::InvalidTitle);
+            }
+            if state.assignments.contains_key(id) {
+                return Err(TxError::DuplicateAssignment(id.clone()));
+            }
+        }
+
+        TxPayload::Submission { assignment, file_hash } => {
+            spender(tx, state)?;
+            if !state.assignments.contains_key(assignment) {
+                return Err(TxError::UnknownAssignment(assignment.clone()));
+            }
+            if !is_hex_hash(file_hash) {
+                return Err(TxError::InvalidField("file_hash"));
+            }
+            let duplicate = state
+                .submissions
+                .iter()
+                .any(|x| x.student == tx.signer && x.assignment == *assignment && x.file_hash == *file_hash);
+            if duplicate {
+                return Err(TxError::DuplicateSubmission);
+            }
+        }
+
+        TxPayload::MigrateStudent { old, new } => {
+            if !config.is_teacher(&tx.signer) && !config.is_dean(&tx.signer) {
+                return Err(TxError::NotTeacherOrDean { kind: tx.kind() });
+            }
+            require_student(old)?;
+            if !is_valid_public_key(new) || new == old {
+                return Err(TxError::InvalidStudentKey);
+            }
+            if state.is_registered(new) {
+                return Err(TxError::AlreadyRegistered);
+            }
+            if state.migrations.contains_key(new) {
+                return Err(TxError::KeyMigrated);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Тратить монеты (покупка, парковка) может только зарегистрированный студент.
+fn spender<'a>(tx: &Transaction, state: &'a State) -> Result<&'a StudentState, TxError> {
+    state.student(&tx.signer).ok_or(TxError::NotStudent)
+}
+
+/// Номер траты — прошлый + 1 (нумерация общая для покупок и парковки),
+/// и монет хватает.
+fn check_nonce_and_balance(student: &StudentState, nonce: u64, price: u64) -> Result<(), TxError> {
+    let expected = student.nonce + 1;
+    if nonce != expected {
+        return Err(TxError::InvalidNonce { expected, got: nonce });
+    }
+    if student.balance < price {
+        return Err(TxError::InsufficientFunds {
+            balance: student.balance,
+            price,
+        });
     }
     Ok(())
 }

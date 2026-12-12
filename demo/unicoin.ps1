@@ -2,22 +2,27 @@
 #
 # Запуск из корня проекта:
 #   powershell -ExecutionPolicy Bypass -File demo\unicoin.ps1
-#   powershell -ExecutionPolicy Bypass -File demo\unicoin.ps1 -PublicUrl https://xxxx.trycloudflare.com
+#   powershell -ExecutionPolicy Bypass -File demo\unicoin.ps1 -Keep
+#   powershell -ExecutionPolicy Bypass -File demo\unicoin.ps1 -NgrokDomain my-name.ngrok-free.app
 #
 # Скрипт создаёт ключи, genesis.json и shop.json в demo\unicoin, поднимает
 # HTTPS-туннель cloudflared (телефону нужен HTTPS), запускает в отдельных
 # окнах узлы «Деканат» (порт 3001, с панелью преподавателя) и «Школа» (3002)
 # и открывает панель преподавателя.
 #
-# -Keep      продолжить с уже созданной сетью (ключи и цепочки сохраняются).
-#            Перед этим закройте окна узлов и туннеля.
-# -NoTunnel  не поднимать туннель (показ только на ноутбуке).
-# -PublicUrl свой HTTPS-адрес вместо туннеля cloudflared.
-# -Password  пароль панели преподавателя (по умолчанию demo). Через туннель
-#            панель доступна из интернета — задайте свой.
+# -Keep        продолжить с уже созданной сетью (ключи и цепочки сохраняются).
+#              Перед этим закройте окна узлов.
+# -NgrokDomain постоянный домен ngrok (например, my-name.ngrok-free.app).
+#              Запоминается в demo\ngrok-domain.txt: дальше скрипт сам
+#              поднимает ngrok, и адрес не меняется между запусками.
+# -NoTunnel    не поднимать туннель (показ только на ноутбуке).
+# -PublicUrl   свой HTTPS-адрес вместо туннеля.
+# -Password    пароль панели преподавателя (по умолчанию demo). Через туннель
+#              панель доступна из интернета — задайте свой.
 param(
     [switch]$Keep,
     [switch]$NoTunnel,
+    [string]$NgrokDomain = '',
     [string]$PublicUrl = '',
     [string]$Password = 'demo'
 )
@@ -46,15 +51,20 @@ $nodes = @(
 )
 
 if ($fresh) {
-    Write-Host '=== Ключи валидаторов и преподавателя' -ForegroundColor Cyan
+    Write-Host '=== Ключи валидаторов и преподавателей' -ForegroundColor Cyan
     foreach ($n in $nodes) { uc keygen --name $n.Name --out "keys/$($n.Key).json" | Out-Null }
     uc keygen --name 'Преподаватель' --out keys/teacher.json | Out-Null
+    uc keygen --name 'Второй преподаватель' --out keys/teacher2.json | Out-Null
+    uc keygen --name 'Учебная часть' --out keys/dean.json | Out-Null
 
     Write-Host '=== genesis.json и shop.json' -ForegroundColor Cyan
+    # Панель работает от имени первого преподавателя (PP1, Algorithms, DB).
+    # BIS и AndroidDev ведёт второй: оценку по ним сеть с панели не примет.
     uc genesis --validator keys/dekanat.json --validator keys/school.json `
-        --teacher keys/teacher.json `
-        --subject 'pp1=PP1' --subject 'algorithms=Algorithms' --subject 'bis=BIS' `
-        --subject 'db=DB' --subject 'androiddev=AndroidDev' `
+        --teacher 'keys/teacher.json=pp1,algorithms,db' --teacher 'keys/teacher2.json=bis,androiddev' `
+        --dean keys/dean.json `
+        --subject 'pp1=PP1:5' --subject 'algorithms=Algorithms:5' --subject 'bis=BIS:5' `
+        --subject 'db=DB:5' --subject 'androiddev=AndroidDev:5' `
         --semester-start 2026-09-01
 
     foreach ($n in $nodes) {
@@ -69,9 +79,52 @@ if ($fresh) {
         )
         if ($n.Panel) {
             $lines += 'teacher_key = "keys/teacher.json"'
+            # В демо деканат подписывает с того же ноутбука; в реальности — со своего.
+            $lines += 'dean_key = "keys/dean.json"'
             $lines += "admin_password = `"$Password`""
         }
         [IO.File]::WriteAllText((Join-Path $work "node-$($n.Id).toml"), ($lines -join "`n") + "`n")
+    }
+}
+
+# Постоянный адрес через ngrok: домен запоминается, чтобы не вводить его каждый раз.
+$domainFile = Join-Path $PSScriptRoot 'ngrok-domain.txt'
+if ($NgrokDomain) {
+    $NgrokDomain = $NgrokDomain.Trim() -replace '^https?://', '' -replace '/+$', ''
+    [IO.File]::WriteAllText($domainFile, $NgrokDomain)
+} elseif (-not $PublicUrl -and -not $NoTunnel -and (Test-Path $domainFile)) {
+    $NgrokDomain = (Get-Content $domainFile -Raw).Trim()
+    Write-Host "=== Домен ngrok из demo\ngrok-domain.txt: $NgrokDomain" -ForegroundColor Cyan
+}
+if ($NgrokDomain -and -not $PublicUrl -and -not $NoTunnel) {
+    # Терминал, открытый до установки ngrok, не видит обновлённый PATH:
+    # тогда ищем ngrok там, куда его ставит winget.
+    $ngPath = (Get-Command ngrok -ErrorAction SilentlyContinue).Source
+    if (-not $ngPath) {
+        $ngPath = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages') -Directory -Filter 'Ngrok.Ngrok*' -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path $_.FullName 'ngrok.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+    }
+    $configured = $false
+    if ($ngPath) {
+        & $ngPath config check *> $null
+        $configured = $LASTEXITCODE -eq 0
+    }
+    if (-not $ngPath) {
+        Write-Host 'ngrok не найден. Установите его: winget install --id Ngrok.Ngrok' -ForegroundColor Yellow
+        Write-Host 'Пока поднимаю временный туннель cloudflared.' -ForegroundColor Yellow
+    } elseif (-not $configured) {
+        Write-Host 'У ngrok нет токена. Скопируйте токен из кабинета ngrok (Your Authtoken) и выполните:' -ForegroundColor Yellow
+        Write-Host "  & '$ngPath' config add-authtoken <токен>"
+        Write-Host 'Пока поднимаю временный туннель cloudflared.' -ForegroundColor Yellow
+    } else {
+        $PublicUrl = "https://$NgrokDomain"
+        if (Get-Process ngrok -ErrorAction SilentlyContinue) {
+            Write-Host "=== ngrok уже работает: $PublicUrl" -ForegroundColor Cyan
+        } else {
+            Write-Host "=== Поднимаю ngrok (окно «туннель»): $PublicUrl" -ForegroundColor Cyan
+            $cmd = "`$Host.UI.RawUI.WindowTitle = 'UniCoin: туннель ngrok (не закрывать)'; & '$ngPath' http 3001 --url $PublicUrl"
+            Start-Process powershell -ArgumentList '-NoExit', '-Command', $cmd
+        }
     }
 }
 
@@ -139,7 +192,10 @@ Write-Host ''
 if ($PublicUrl) {
     Write-Host "Адрес для телефона: $PublicUrl" -ForegroundColor Green
     Write-Host "  QR-коды в панели ведут на него. Проверка телефона: $PublicUrl/selftest"
-    Write-Host '  Окно туннеля не закрывайте: при перезапуске адрес сменится.'
+    if ($PublicUrl -like '*.trycloudflare.com') {
+        Write-Host '  Окно туннеля не закрывайте: при новом туннеле адрес сменится и телефонам придётся'
+        Write-Host '  регистрироваться заново. Постоянный адрес: параметр -NgrokDomain (см. README).'
+    }
     Start-Process "$base/admin"
 } else {
     Write-Host 'Туннеля нет: QR-коды ведут на 127.0.0.1 и с телефона не откроются.' -ForegroundColor Yellow
@@ -152,3 +208,4 @@ foreach ($n in $nodes) {
 }
 Write-Host 'Проверить цепочку узла (шаг 8 демо):'
 Write-Host "  & '$exe' chain validate --config '$work\node-b.toml'"
+Write-Host "Пример прошлых семестров для профиля студента: $PSScriptRoot\sample-transcript.csv"

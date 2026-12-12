@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use unicoin::block::Block;
 use unicoin::chain::Blockchain;
-use unicoin::config::{ChainConfig, Genesis, Member, Shop, Subject};
+use unicoin::config::{ChainConfig, Genesis, Member, Shop, Subject, Teacher};
 use unicoin::keys::KeyPair;
 use unicoin::transaction::{
-    AttendanceEntry, Mark, SemesterPart, Transaction, TxPayload, checkin_message, purchase_message,
+    AttendanceEntry, Mark, SemesterPart, Transaction, TxPayload, checkin_message, parking_message,
+    purchase_message,
 };
 
 pub const START: u64 = 1_800_000_000;
@@ -19,7 +20,12 @@ pub const NOW: u64 = START + 100_000;
 
 pub struct Net {
     pub validators: Vec<KeyPair>,
+    /// Ведёт все предметы (список предметов в genesis пуст).
     pub teacher: KeyPair,
+    /// Ведёт только `prog`.
+    pub prog_teacher: KeyPair,
+    /// Учебная часть деканата.
+    pub dean: KeyPair,
     pub config: Arc<ChainConfig>,
 }
 
@@ -42,19 +48,29 @@ impl Net {
             KeyPair::generate("Студсовет"),
         ];
         let teacher = KeyPair::generate("Преподаватель");
+        let prog_teacher = KeyPair::generate("Преподаватель программирования");
+        let dean = KeyPair::generate("Учебная часть");
         let genesis = Genesis {
             network_start: START,
             slot_seconds: SLOT,
             validators: validators.iter().map(member).collect(),
-            teachers: vec![member(&teacher)],
+            teachers: vec![
+                Teacher { name: teacher.name().into(), public_key: teacher.public_key(), subjects: vec![] },
+                Teacher {
+                    name: prog_teacher.name().into(),
+                    public_key: prog_teacher.public_key(),
+                    subjects: vec!["prog".into()],
+                },
+            ],
+            deans: vec![member(&dean)],
             subjects: vec![
-                Subject { id: "math".into(), name: "Математика".into() },
-                Subject { id: "prog".into(), name: "Программирование".into() },
+                Subject { id: "math".into(), name: "Математика".into(), credits: 5 },
+                Subject { id: "prog".into(), name: "Программирование".into(), credits: 3 },
             ],
             semester_start: "2026-09-01".into(),
         };
         let config = Arc::new(ChainConfig::new(genesis, shop).unwrap());
-        Net { validators, teacher, config }
+        Net { validators, teacher, prog_teacher, dean, config }
     }
 
     pub fn chain(&self) -> Blockchain {
@@ -153,6 +169,27 @@ pub fn signed_mark(student: &KeyPair, lesson_id: &str, code: &str) -> Attendance
 
 pub fn manual_mark(student: &KeyPair) -> AttendanceEntry {
     AttendanceEntry { student: student.public_key(), mark: Mark::Manual }
+}
+
+/// Оплата парковки, подписанная студентом, как это делает телефон.
+pub fn parking(student: &KeyPair, hours: u32, price: u64, nonce: u64) -> Transaction {
+    let signer = student.public_key();
+    let signature = student.sign(parking_message(hours, price, nonce, &signer).as_bytes());
+    Transaction {
+        payload: TxPayload::Parking { hours, price, nonce },
+        signer,
+        signature,
+    }
+}
+
+/// Посещение пары по предмету `subject`, отметки ручные.
+pub fn lesson(net: &Net, lesson_id: &str, subject: &str, students: &[&KeyPair]) -> Transaction {
+    net.teacher_tx(TxPayload::Attendance {
+        lesson_id: lesson_id.into(),
+        subject: subject.into(),
+        date: "2026-11-28".into(),
+        entries: students.iter().map(|s| manual_mark(s)).collect(),
+    })
 }
 
 /// Покупка, подписанная студентом, как это делает телефон.

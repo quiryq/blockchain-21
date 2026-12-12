@@ -18,17 +18,44 @@ use crate::keys::is_valid_public_key;
 use crate::time::parse_date;
 use crate::transaction::SemesterPart;
 
-/// Валидатор или преподаватель: имя и публичный ключ.
+/// Валидатор: имя и публичный ключ.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub name: String,
     pub public_key: String,
 }
 
+/// Преподаватель и предметы, по которым он может ставить оценки
+/// и записывать посещаемость.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Teacher {
+    pub name: String,
+    pub public_key: String,
+    /// Пустой список — все предметы. Так читаются `genesis.json`,
+    /// созданные до появления этого поля: их хеш при этом не меняется.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subjects: Vec<String>,
+}
+
+/// Кредиты предмета, если в `genesis.json` они не указаны.
+pub const DEFAULT_CREDITS: u32 = 5;
+
+fn default_credits() -> u32 {
+    DEFAULT_CREDITS
+}
+
+fn is_default_credits(credits: &u32) -> bool {
+    *credits == DEFAULT_CREDITS
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subject {
     pub id: String,
     pub name: String,
+    /// Кредиты для расчёта GPA. Значение по умолчанию в файл не пишется,
+    /// чтобы старые `genesis.json` давали тот же хеш.
+    #[serde(default = "default_credits", skip_serializing_if = "is_default_credits")]
+    pub credits: u32,
 }
 
 /// Содержимое `genesis.json`.
@@ -39,7 +66,11 @@ pub struct Genesis {
     pub slot_seconds: u64,
     /// Порядок важен: слот `n` принадлежит `validators[n % len]`.
     pub validators: Vec<Member>,
-    pub teachers: Vec<Member>,
+    pub teachers: Vec<Teacher>,
+    /// Учебная часть деканата: вторая подпись под исправлением оценки.
+    /// В старых `genesis.json` поля нет — исправления там недоступны.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deans: Vec<Member>,
     pub subjects: Vec<Subject>,
     /// Первый день семестра, `YYYY-MM-DD`. По нему посещения делятся
     /// на части семестра: недели 1–7, 8–14 и всё, что дальше.
@@ -51,31 +82,56 @@ pub struct ShopItem {
     pub id: String,
     pub name: String,
     pub price: u64,
+    /// Сколько штук на семестр. Нет поля — без ограничений.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock: Option<u32>,
+}
+
+/// Тариф парковки: цена часа и разрешённые длительности.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkingTariff {
+    pub price_per_hour: u64,
+    pub hours: Vec<u32>,
+}
+
+impl Default for ParkingTariff {
+    fn default() -> Self {
+        ParkingTariff {
+            price_per_hour: 10,
+            hours: vec![1, 2, 4],
+        }
+    }
 }
 
 /// Содержимое `shop.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shop {
     pub items: Vec<ShopItem>,
+    /// Тариф парковки. Нет поля (старые `shop.json`) — тариф по умолчанию.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parking: Option<ParkingTariff>,
 }
 
 impl Shop {
-    /// Каталог из ТЗ. `genesis` записывает его в `shop.json`, если файла ещё нет.
+    /// Каталог из ТЗ и тариф парковки. `genesis` записывает его в `shop.json`,
+    /// если файла ещё нет.
     pub fn default_catalog() -> Self {
-        let item = |id: &str, name: &str, price| ShopItem {
+        let item = |id: &str, name: &str, price, stock| ShopItem {
             id: id.into(),
             name: name.into(),
             price,
+            stock,
         };
         Shop {
             items: vec![
-                item("tea", "Чай", 15),
-                item("coffee", "Кофе", 20),
-                item("stickers", "Стикерпак", 30),
-                item("mug", "Кружка с логотипом", 100),
-                item("tshirt", "Футболка", 150),
-                item("hoodie", "Худи", 300),
+                item("tea", "Чай", 15, None),
+                item("coffee", "Кофе", 20, None),
+                item("stickers", "Стикерпак", 30, Some(20)),
+                item("mug", "Кружка с логотипом", 100, Some(10)),
+                item("tshirt", "Футболка", 150, Some(5)),
+                item("hoodie", "Худи", 300, Some(3)),
             ],
+            parking: Some(ParkingTariff::default()),
         }
     }
 }
@@ -85,6 +141,7 @@ impl Shop {
 pub struct ChainConfig {
     pub genesis: Genesis,
     pub shop: Shop,
+    parking: ParkingTariff,
     semester_start_day: i64,
     hash: String,
 }
@@ -94,15 +151,34 @@ impl ChainConfig {
         ensure!(genesis.slot_seconds > 0, "slot_seconds должен быть больше нуля");
         ensure!(!genesis.validators.is_empty(), "нужен хотя бы один валидатор");
         let mut keys = HashSet::new();
-        for m in genesis.validators.iter().chain(&genesis.teachers) {
-            ensure!(is_valid_public_key(&m.public_key), "у «{}» неверный публичный ключ", m.name);
-            ensure!(keys.insert(&m.public_key), "ключ «{}» встречается дважды", m.name);
+        let members = genesis
+            .validators
+            .iter()
+            .chain(&genesis.deans)
+            .map(|m| (&m.name, &m.public_key))
+            .chain(genesis.teachers.iter().map(|t| (&t.name, &t.public_key)));
+        for (name, key) in members {
+            ensure!(is_valid_public_key(key), "у «{name}» неверный публичный ключ");
+            ensure!(keys.insert(key), "ключ «{name}» встречается дважды");
         }
         let mut ids = HashSet::new();
         for s in &genesis.subjects {
             ensure!(is_valid_id(&s.id), "id предмета «{}»: только a-z, 0-9, - и _", s.id);
             ensure!(ids.insert(&s.id), "предмет {} встречается дважды", s.id);
+            ensure!((1..=30).contains(&s.credits), "у предмета {} кредитов должно быть от 1 до 30", s.id);
         }
+        for t in &genesis.teachers {
+            for s in &t.subjects {
+                ensure!(ids.contains(s), "у преподавателя «{}» указан неизвестный предмет {s}", t.name);
+            }
+        }
+        let parking = shop.parking.clone().unwrap_or_default();
+        ensure!(parking.price_per_hour > 0, "цена часа парковки должна быть больше нуля");
+        ensure!(!parking.hours.is_empty(), "у парковки нужен хотя бы один вариант длительности");
+        ensure!(
+            parking.hours.iter().all(|h| (1..=24).contains(h)),
+            "длительность парковки — от 1 до 24 часов"
+        );
         let semester_start_day = parse_date(&genesis.semester_start)
             .with_context(|| format!("semester_start «{}» — не дата YYYY-MM-DD", genesis.semester_start))?;
         let mut ids = HashSet::new();
@@ -121,6 +197,7 @@ impl ChainConfig {
         Ok(ChainConfig {
             genesis,
             shop,
+            parking,
             semester_start_day,
             hash,
         })
@@ -161,12 +238,35 @@ impl ChainConfig {
         self.genesis.validators.iter().find(|m| m.public_key == key)
     }
 
-    pub fn teacher(&self, key: &str) -> Option<&Member> {
+    pub fn teacher(&self, key: &str) -> Option<&Teacher> {
         self.genesis.teachers.iter().find(|m| m.public_key == key)
     }
 
     pub fn is_teacher(&self, key: &str) -> bool {
         self.teacher(key).is_some()
+    }
+
+    pub fn dean(&self, key: &str) -> Option<&Member> {
+        self.genesis.deans.iter().find(|m| m.public_key == key)
+    }
+
+    pub fn is_dean(&self, key: &str) -> bool {
+        self.dean(key).is_some()
+    }
+
+    /// Ведёт ли преподаватель `key` предмет `subject`.
+    pub fn teaches(&self, key: &str, subject: &str) -> bool {
+        self.teacher(key)
+            .is_some_and(|t| t.subjects.is_empty() || t.subjects.iter().any(|s| s == subject))
+    }
+
+    /// Предметы преподавателя (все, если в genesis список пуст).
+    pub fn teacher_subjects(&self, key: &str) -> Vec<&Subject> {
+        self.genesis.subjects.iter().filter(|s| self.teaches(key, &s.id)).collect()
+    }
+
+    pub fn parking(&self) -> &ParkingTariff {
+        &self.parking
     }
 
     // ---------- предметы, магазин, семестр ----------
@@ -220,6 +320,7 @@ struct NodeToml {
     shop: PathBuf,
     validator_key: Option<PathBuf>,
     teacher_key: Option<PathBuf>,
+    dean_key: Option<PathBuf>,
     #[serde(default)]
     peers: Vec<String>,
     admin_password: Option<String>,
@@ -242,6 +343,9 @@ pub struct NodeConfig {
     /// Ключ преподавателя. Нужен для панели: узел подписывает им
     /// регистрации, посещения и оценки.
     pub teacher_key: Option<PathBuf>,
+    /// Ключ учебной части деканата: вторая подпись под исправлениями оценок
+    /// и переносами на новый телефон. В демо лежит на том же узле, что и панель.
+    pub dean_key: Option<PathBuf>,
     pub peers: Vec<String>,
     pub admin_password: Option<String>,
     /// Внешний HTTPS-адрес (туннель). Из него собираются ссылки в QR-кодах.
@@ -268,6 +372,7 @@ impl NodeConfig {
             shop: resolve(raw.shop),
             validator_key: raw.validator_key.map(resolve),
             teacher_key: raw.teacher_key.map(resolve),
+            dean_key: raw.dean_key.map(resolve),
             peers: raw.peers,
             admin_password: raw.admin_password,
             public_url: raw.public_url.map(|u| u.trim_end_matches('/').to_owned()),

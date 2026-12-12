@@ -128,6 +128,52 @@ nav.tabs button.active { color: var(--accent); border-bottom-color: var(--accent
 .vname.v1 { color: var(--v1); }
 .vname.v2 { color: var(--v2); }
 .tx { padding: 8px 0; border-top: 1px dashed var(--line); font-size: 14px; }
+/* ---------- статистика и графики ---------- */
+:root {
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --chart-grid: #e7e7e7;
+  --chart-axis: #c2c2c2;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --series-1: #338ced; --series-2: #e76624; --chart-grid: #303030; --chart-axis: #474747; }
+}
+.stat-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stat-tile { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
+.stat-tile.hero { grid-column: span 2; }
+@media (max-width: 420px) { .stat-tile.hero { grid-column: auto; } }
+.stat-label { font-size: 13px; color: var(--muted); }
+.stat-value { font-size: 28px; font-weight: 600; line-height: 1.2; margin-top: 4px; }
+.stat-tile.hero .stat-value { font-size: 52px; }
+.stat-note { font-size: 13px; color: var(--muted); margin-top: 2px; }
+.chart { position: relative; }
+.chart svg { max-width: 100%; height: auto; display: block; overflow: visible; }
+.chart .s1 { fill: var(--series-1); }
+.chart .s2 { fill: var(--series-2); }
+.chart .grid { stroke: var(--chart-grid); stroke-width: 1; }
+.chart .axis { stroke: var(--chart-axis); stroke-width: 1; }
+.chart .tick { fill: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.chart .label { fill: var(--muted); font-size: 13px; }
+.chart .value { fill: var(--text); font-size: 13px; font-weight: 600; }
+.chart .hit { fill: transparent; cursor: default; outline: none; }
+.chart .hit:hover, .chart .hit:focus { fill: var(--text); fill-opacity: 0.04; }
+.chart-tip {
+  position: absolute; z-index: 5; pointer-events: none; min-width: 120px;
+  background: var(--card); color: var(--text); border: 1px solid var(--line);
+  border-radius: 8px; padding: 8px 10px; font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,.18);
+}
+.legend { display: flex; gap: 16px; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+.legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.legend .sw.s1 { background: var(--series-1); }
+.legend .sw.s2 { background: var(--series-2); }
+details { margin-top: 8px; }
+details table { margin-top: 6px; }
+.badges { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+.badge-card { border: 1px solid var(--line); border-radius: 10px; padding: 10px; text-align: center; }
+.badge-card .icon { font-size: 26px; line-height: 1; }
+.badge-card.off { opacity: .45; filter: grayscale(1); }
+.badge-card .title { font-weight: 600; font-size: 14px; margin-top: 4px; }
+
 .toast {
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 10;
   max-width: calc(100% - 32px); padding: 12px 16px; border-radius: 10px;

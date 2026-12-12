@@ -90,6 +90,44 @@ pub enum TxPayload {
     /// Покупка в магазине: монеты сжигаются. `nonce` — номер покупки
     /// студента (прошлый + 1), защищает от повторной отправки.
     Purchase { item: String, price: u64, nonce: u64 },
+    /// Оплата парковки: −часы × тариф монет. Нумерация общая с покупками.
+    /// Госномер в цепочку не пишется: это персональные данные, их хранит
+    /// узел, принявший оплату.
+    Parking { hours: u32, price: u64, nonce: u64 },
+    /// Хеш данных студента, которые хранятся вне цепочки (ЕНТ, прошлые
+    /// семестры, группа). По нему любой проверит, что эти данные не меняли.
+    /// `version` — прошлая + 1: старую запись нельзя отправить повторно
+    /// и так откатить профиль к прежней версии.
+    ProfileAnchor { student: String, profile_hash: String, version: u64 },
+    /// Исправление уже поставленной оценки. Две подписи: преподаватель
+    /// предмета подписывает само исправление ([`correction_message`]),
+    /// учебная часть деканата подписывает транзакцию целиком.
+    /// `revision` — номер исправления этой оценки (прошлый + 1).
+    GradeCorrection {
+        student: String,
+        subject: String,
+        part: SemesterPart,
+        old_points: u32,
+        new_points: u32,
+        revision: u32,
+        reason: String,
+        teacher: String,
+        teacher_signature: String,
+    },
+    /// Домашнее задание с дедлайном (секунды Unix). Подписывает преподаватель предмета.
+    Assignment {
+        id: String,
+        subject: String,
+        title: String,
+        deadline: u64,
+    },
+    /// Сдача задания: SHA-256 файла. Сам файл остаётся у студента, а блок
+    /// фиксирует, что именно этот файл существовал к этому времени.
+    Submission { assignment: String, file_hash: String },
+    /// Перенос студента на новый ключ (новый телефон): баланс, оценки
+    /// и бейджи переходят на `new`, ключ `old` отключается.
+    /// Подписывает преподаватель или учебная часть.
+    MigrateStudent { old: String, new: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +191,34 @@ impl Transaction {
                 part.as_str()
             ),
             TxPayload::Purchase { item, price, nonce } => purchase_message(item, *price, *nonce, signer),
+            TxPayload::Parking { hours, price, nonce } => parking_message(*hours, *price, *nonce, signer),
+            TxPayload::ProfileAnchor {
+                student,
+                profile_hash,
+                version,
+            } => format!("unicoin|profile|{student}|{version}|{profile_hash}|{signer}"),
+            TxPayload::GradeCorrection {
+                student,
+                subject,
+                part,
+                old_points,
+                new_points,
+                revision,
+                reason,
+                teacher,
+                teacher_signature,
+            } => format!(
+                "unicoin|correction-approve|{}|{teacher_signature}|{signer}",
+                correction_message(student, subject, *part, *old_points, *new_points, *revision, reason, teacher)
+            ),
+            TxPayload::Assignment {
+                id,
+                subject,
+                title,
+                deadline,
+            } => format!("unicoin|assignment|{id}|{subject}|{}|{deadline}|{signer}", text_hash(title)),
+            TxPayload::Submission { assignment, file_hash } => submission_message(assignment, file_hash, signer),
+            TxPayload::MigrateStudent { old, new } => format!("unicoin|migrate|{old}|{new}|{signer}"),
         };
         s.into_bytes()
     }
@@ -178,8 +244,60 @@ impl Transaction {
             TxPayload::Attendance { .. } => "Attendance",
             TxPayload::Grade { .. } => "Grade",
             TxPayload::Purchase { .. } => "Purchase",
+            TxPayload::Parking { .. } => "Parking",
+            TxPayload::ProfileAnchor { .. } => "ProfileAnchor",
+            TxPayload::GradeCorrection { .. } => "GradeCorrection",
+            TxPayload::Assignment { .. } => "Assignment",
+            TxPayload::Submission { .. } => "Submission",
+            TxPayload::MigrateStudent { .. } => "MigrateStudent",
         }
     }
+}
+
+/// SHA-256 произвольного текста в hex. Свободный текст (причина исправления,
+/// название задания) входит в подписываемую строку только хешем: в нём могут
+/// быть любые символы, включая разделитель `|`.
+pub fn text_hash(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+/// Строка, которую подписывает преподаватель, предлагая исправление оценки.
+#[allow(clippy::too_many_arguments)]
+pub fn correction_message(
+    student: &str,
+    subject: &str,
+    part: SemesterPart,
+    old_points: u32,
+    new_points: u32,
+    revision: u32,
+    reason: &str,
+    teacher: &str,
+) -> String {
+    format!(
+        "unicoin|correction|{student}|{subject}|{}|{old_points}|{new_points}|{revision}|{}|{teacher}",
+        part.as_str(),
+        text_hash(reason)
+    )
+}
+
+/// Строка, которую телефон подписывает при сдаче задания.
+pub fn submission_message(assignment: &str, file_hash: &str, student: &str) -> String {
+    format!("unicoin|submit|{assignment}|{file_hash}|{student}")
+}
+
+/// SHA-256 в hex: 64 символа `0-9a-f`.
+pub fn is_hex_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// Строка, которую телефон подписывает при оплате парковки.
+pub fn parking_message(hours: u32, price: u64, nonce: u64, student: &str) -> String {
+    format!("unicoin|parking|{hours}|{price}|{nonce}|{student}")
+}
+
+/// Строка, которой телефон доказывает, что ключ его, когда просит транскрипт.
+pub fn transcript_access_message(student: &str, timestamp: u64) -> String {
+    format!("unicoin|transcript|{student}|{timestamp}")
 }
 
 /// Строка, которую телефон подписывает при отметке на паре.

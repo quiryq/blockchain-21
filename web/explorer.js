@@ -27,6 +27,8 @@ export function mountExplorer(root, { names = async () => ({}) } = {}) {
   const who = (key) => {
     const t = info.teachers.find((m) => m.public_key === key);
     if (t) return `преподаватель ${esc(t.name)}`;
+    const d = (info.deans || []).find((m) => m.public_key === key);
+    if (d) return `деканат: ${esc(d.name)}`;
     return nameMap[key] ? `${esc(nameMap[key])} <span class="mono muted">${short(key)}</span>` : `<span class="mono">${short(key)}</span>`;
   };
   const subject = (id) => esc(info.subjects.find((s) => s.id === id)?.name || id);
@@ -46,6 +48,19 @@ export function mountExplorer(root, { names = async () => ({}) } = {}) {
         return `<b>Grade</b> · ${who(p.student)} · ${subject(p.subject)} · ${part(p.part)}: <b>${p.points}</b>`;
       case 'Purchase':
         return `<b>Purchase</b> · ${item(p.item)} за ${p.price} монет · nonce ${p.nonce}`;
+      case 'Parking':
+        return `<b>Parking</b> · ${p.hours} ч за ${p.price} монет · nonce ${p.nonce} <span class="small muted">(госномер в цепочку не пишется)</span>`;
+      case 'GradeCorrection':
+        return `<b>GradeCorrection</b> · ${who(p.student)} · ${subject(p.subject)} · ${part(p.part)}: <b>${p.old_points} → ${p.new_points}</b> · «${esc(p.reason)}»<br>
+          <span class="badge ok">подпись преподавателя: ${who(p.teacher)}</span> <span class="badge ok">подпись деканата</span>`;
+      case 'Assignment':
+        return `<b>Assignment</b> · ${subject(p.subject)} · «${esc(p.title)}» · дедлайн ${fmtTime(p.deadline)}`;
+      case 'Submission':
+        return `<b>Submission</b> · задание <span class="mono">${esc(p.assignment)}</span> · SHA-256 файла <span class="mono">${esc(p.file_hash.slice(0, 16))}…</span> <span class="small muted">(сам файл — у студента)</span>`;
+      case 'MigrateStudent':
+        return `<b>MigrateStudent</b> · ${who(p.old)} → ${who(p.new)} <span class="small muted">(новый телефон)</span>`;
+      case 'ProfileAnchor':
+        return `<b>ProfileAnchor</b> · профиль ${who(p.student)} · хеш <span class="mono">${esc(p.profile_hash.slice(0, 16))}…</span> <span class="small muted">(сами данные — вне цепочки)</span>`;
       default:
         return esc(p.type);
     }

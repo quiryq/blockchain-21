@@ -94,3 +94,9 @@ export async function sign(id, message) {
 export const checkinMessage = (lesson, code, student) => `unicoin|checkin|${lesson}|${code}|${student}`;
 export const purchaseMessage = (item, price, nonce, student) =>
   `unicoin|purchase|${item}|${price}|${nonce}|${student}`;
+export const parkingMessage = (hours, price, nonce, student) =>
+  `unicoin|parking|${hours}|${price}|${nonce}|${student}`;
+export const transcriptAccessMessage = (student, timestamp) =>
+  `unicoin|transcript|${student}|${timestamp}`;
+export const submissionMessage = (assignment, fileHash, student) =>
+  `unicoin|submit|${assignment}|${fileHash}|${student}`;

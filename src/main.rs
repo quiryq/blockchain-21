@@ -5,7 +5,9 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 
 use unicoin::block::Block;
-use unicoin::config::{ChainConfig, Genesis, Member, NodeConfig, Shop, Subject, read_json};
+use unicoin::config::{
+    ChainConfig, DEFAULT_CREDITS, Genesis, Member, NodeConfig, Shop, Subject, Teacher, read_json,
+};
 use unicoin::keys::KeyPair;
 use unicoin::short;
 use unicoin::storage::{Storage, write_json};
@@ -39,10 +41,14 @@ enum Command {
         /// Файлы ключей валидаторов, в порядке очереди слотов
         #[arg(long = "validator", required = true)]
         validators: Vec<PathBuf>,
-        /// Файлы ключей преподавателей
+        /// Ключ преподавателя и его предметы: keys/t.json=pp1,db.
+        /// Без списка предметов — все предметы
         #[arg(long = "teacher")]
-        teachers: Vec<PathBuf>,
-        /// Предмет в виде id=Название, например pp1=PP1
+        teachers: Vec<String>,
+        /// Ключи учебной части деканата (вторая подпись под исправлением оценки)
+        #[arg(long = "dean")]
+        deans: Vec<PathBuf>,
+        /// Предмет: id=Название или id=Название:кредиты, например pp1=PP1:5
         #[arg(long = "subject", required = true)]
         subjects: Vec<String>,
         /// Первый день семестра, YYYY-MM-DD
@@ -119,6 +125,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Genesis {
             validators,
             teachers,
+            deans,
             subjects,
             semester_start,
             slot_seconds,
@@ -126,7 +133,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             out,
             shop,
         } => {
-            let members = |paths: &[PathBuf]| -> anyhow::Result<Vec<Member>> {
+            let members = |paths: &[PathBuf]| {
                 paths
                     .iter()
                     .map(|p| {
@@ -136,15 +143,41 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                             public_key: key.public_key(),
                         })
                     })
-                    .collect()
+                    .collect::<anyhow::Result<Vec<_>>>()
             };
+            let validators = members(&validators)?;
+            let deans = members(&deans)?;
+            let teachers = teachers
+                .iter()
+                .map(|t| {
+                    let (path, list) = t.split_once('=').unwrap_or((t, ""));
+                    let key = KeyPair::load(Path::new(path))?;
+                    Ok(Teacher {
+                        name: key.name().to_owned(),
+                        public_key: key.public_key(),
+                        subjects: list
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
             let subjects = subjects
                 .iter()
                 .map(|s| {
-                    let (id, name) = s.split_once('=').context("предмет задаётся как id=Название")?;
+                    let (id, rest) = s.split_once('=').context("предмет задаётся как id=Название")?;
+                    let (name, credits) = match rest.rsplit_once(':') {
+                        Some((name, c)) if c.trim().parse::<u32>().is_ok() => {
+                            (name, c.trim().parse().expect("проверено выше"))
+                        }
+                        _ => (rest, DEFAULT_CREDITS),
+                    };
                     Ok(Subject {
                         id: id.trim().to_owned(),
                         name: name.trim().to_owned(),
+                        credits,
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
@@ -157,8 +190,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let genesis = Genesis {
                 network_start: start,
                 slot_seconds,
-                validators: members(&validators)?,
-                teachers: members(&teachers)?,
+                validators,
+                teachers,
+                deans,
                 subjects,
                 semester_start,
             };
@@ -255,5 +289,45 @@ fn describe_tx(tx: &Transaction, config: &ChainConfig) -> String {
             short(&tx.signer),
             config.item_name(item)
         ),
+        TxPayload::Parking { hours, price, nonce } => format!(
+            "Parking {} {hours} ч: {price} монет (nonce {nonce})",
+            short(&tx.signer)
+        ),
+        TxPayload::ProfileAnchor {
+            student,
+            profile_hash,
+            version,
+        } => format!(
+            "ProfileAnchor {} v{version} → {}…",
+            short(student),
+            &profile_hash[..profile_hash.len().min(12)]
+        ),
+        TxPayload::GradeCorrection {
+            student,
+            subject,
+            part,
+            old_points,
+            new_points,
+            reason,
+            ..
+        } => format!(
+            "GradeCorrection {} {} {}: {old_points} → {new_points} ({reason})",
+            short(student),
+            config.subject_name(subject),
+            part.as_str()
+        ),
+        TxPayload::Assignment {
+            id, subject, title, deadline,
+        } => format!(
+            "Assignment {id} {}: «{title}», дедлайн {}",
+            config.subject_name(subject),
+            format_timestamp(*deadline)
+        ),
+        TxPayload::Submission { assignment, file_hash } => format!(
+            "Submission {} → {assignment}: файл {}…",
+            short(&tx.signer),
+            &file_hash[..file_hash.len().min(12)]
+        ),
+        TxPayload::MigrateStudent { old, new } => format!("MigrateStudent {} → {}", short(old), short(new)),
     }
 }

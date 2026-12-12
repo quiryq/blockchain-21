@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Node;
-use super::api::{ApiError, ApiResult, bad_request, base_url, order_views, registration_status};
+use super::api::{ApiError, ApiResult, bad_request, base_url, order_views, qr_svg, registration_status};
 use crate::lesson::Lesson;
 use crate::time::unix_now;
 use crate::transaction::{Mark, SemesterPart, Transaction, TxPayload, order_code};
@@ -67,12 +67,12 @@ pub async fn auth(State(node): State<Arc<Node>>, req: Request, next: Next) -> Re
 }
 
 impl Node {
-    fn teacher_key(&self) -> &crate::keys::KeyPair {
+    pub(super) fn teacher_key(&self) -> &crate::keys::KeyPair {
         self.teacher.as_ref().expect("маршруты панели закрыты без ключа преподавателя")
     }
 
     /// Подписывает транзакцию ключом преподавателя и отправляет в сеть.
-    fn submit_as_teacher(&self, payload: TxPayload) -> Result<String, ApiError> {
+    pub(super) fn submit_as_teacher(&self, payload: TxPayload) -> Result<String, ApiError> {
         let tx = Transaction::signed(payload, self.teacher_key());
         let id = tx.id();
         let kind = tx.kind();
@@ -88,13 +88,6 @@ impl Node {
     }
 }
 
-fn qr_svg(data: &str) -> String {
-    use qrcode::render::svg;
-    qrcode::QrCode::new(data.as_bytes())
-        .map(|code| code.render::<svg::Color>().min_dimensions(320, 320).quiet_zone(true).build())
-        .unwrap_or_default()
-}
-
 // ---------- студенты ----------
 
 /// Заявки и зарегистрированные студенты. Студенты, которых зарегистрировали
@@ -108,17 +101,32 @@ async fn students(State(node): State<Arc<Node>>) -> Json<Value> {
     let mut keys: Vec<&String> = requests.keys().chain(pending.students.keys()).collect();
     keys.sort();
     keys.dedup();
+    // Новая заявка с номером студенческого, который уже зарегистрирован, —
+    // скорее всего, студент сменил телефон: предлагаем перенос.
+    let migrate_from = |key: &str, student_id: &str| -> Option<(String, String)> {
+        let id = student_id.trim().to_lowercase();
+        requests
+            .iter()
+            .filter(|(k, i)| k.as_str() != key && i.student_id.trim().to_lowercase() == id)
+            .find(|(k, _)| pending.is_registered(k))
+            .map(|(k, i)| (k.clone(), i.name.clone()))
+    };
     let mut list: Vec<Value> = keys
         .into_iter()
         .map(|key| {
             let info = requests.get(key);
+            let status = registration_status(&node, &chain_state, &pending, key);
+            let from = info
+                .filter(|_| status == "requested")
+                .and_then(|i| migrate_from(key, &i.student_id));
             json!({
                 "key": key,
                 "name": info.map(|i| i.name.clone()),
                 "student_id": info.map(|i| i.student_id.clone()),
                 "requested_at": info.map(|i| i.requested_at),
-                "status": registration_status(&node, &chain_state, &pending, key),
+                "status": status,
                 "balance": chain_state.student(key).map_or(0, |s| s.balance),
+                "migrate_from": from.map(|(k, name)| json!({ "key": k, "name": name })),
             })
         })
         .collect();
@@ -147,15 +155,31 @@ async fn register_link(State(node): State<Arc<Node>>, headers: HeaderMap) -> Jso
 #[derive(Deserialize)]
 struct StartLesson {
     subject: String,
+    /// Зона пары: координаты ноутбука и радиус. Нет — без проверки геопозиции.
+    #[serde(default)]
+    geofence: Option<crate::lesson::Geofence>,
 }
 
 async fn start_lesson(State(node): State<Arc<Node>>, Json(req): Json<StartLesson>) -> ApiResult<Value> {
     let Some(subject) = node.config.subject(&req.subject) else {
         return Err(bad_request("такого предмета нет в genesis.json"));
     };
-    let lesson = Lesson::new(&subject.id, unix_now());
+    if !node.config.teaches(&node.teacher_key().public_key(), &subject.id) {
+        return Err(bad_request(format!("предмет «{}» ведёт другой преподаватель", subject.name)));
+    }
+    let mut lesson = Lesson::new(&subject.id, unix_now());
+    if let Some(zone) = req.geofence {
+        if !(10.0..=5000.0).contains(&zone.radius) {
+            return Err(bad_request("радиус зоны — от 10 до 5000 м"));
+        }
+        lesson.geofence = Some(zone);
+    }
     let id = lesson.id.clone();
-    node.log(format!("начата пара {id}: {}", subject.name));
+    node.log(format!(
+        "начата пара {id}: {}{}",
+        subject.name,
+        lesson.geofence.map_or(String::new(), |z| format!(", геозона {} м", z.radius))
+    ));
     node.lessons().open.insert(id.clone(), lesson);
     Ok(Json(json!({ "id": id })))
 }
@@ -180,13 +204,15 @@ async fn lessons(State(node): State<Arc<Node>>) -> Json<Value> {
 
 /// Текущий QR-код (SVG) и список отметившихся. Панель опрашивает его раз в секунду.
 async fn lesson(State(node): State<Arc<Node>>, Path(id): Path<String>, headers: HeaderMap) -> ApiResult<Value> {
-    let (subject, date, code, left, checkins) = {
+    let (subject, date, code, left, checkins, geofence) = {
         let mut lessons = node.lessons();
         let lesson = lessons.get_mut(&id)?;
         let (code, left) = lesson.current_code(unix_now());
-        (lesson.subject.clone(), lesson.date.clone(), code, left, lesson.checkins.clone())
+        (lesson.subject.clone(), lesson.date.clone(), code, left, lesson.checkins.clone(), lesson.geofence)
     };
-    let url = format!("{}/checkin?lesson={id}&code={code}", base_url(&node, &headers));
+    // geo=1 — телефон сразу спросит геопозицию, а не после первой ошибки.
+    let geo = if geofence.is_some() { "&geo=1" } else { "" };
+    let url = format!("{}/checkin?lesson={id}&code={code}{geo}", base_url(&node, &headers));
     let checkins: Vec<Value> = checkins
         .iter()
         .map(|c| {
@@ -195,6 +221,7 @@ async fn lesson(State(node): State<Arc<Node>>, Path(id): Path<String>, headers: 
                 "name": node.student_name(&c.student),
                 "manual": c.mark == Mark::Manual,
                 "at": c.at,
+                "distance": c.distance.map(|d| d.round()),
             })
         })
         .collect();
@@ -208,6 +235,7 @@ async fn lesson(State(node): State<Arc<Node>>, Path(id): Path<String>, headers: 
         "url": url,
         "qr_svg": qr_svg(&url),
         "checkins": checkins,
+        "geofence": geofence,
     })))
 }
 

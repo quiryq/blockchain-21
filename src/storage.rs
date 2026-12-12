@@ -3,7 +3,9 @@
 //! - `chain.json` — цепочка, сохраняется после каждого блока;
 //! - `students.json` — заявки на регистрацию: ключ → имя и номер студенческого
 //!   (имена в цепочку не пишутся);
-//! - `issued.json` — заказы, отмеченные «Выдано» (вне блокчейна).
+//! - `issued.json` — заказы, отмеченные «Выдано» (вне блокчейна);
+//! - `parking.json` — госномера к оплатам парковки (вне блокчейна);
+//! - `corrections.json` — заявки на исправление оценок, ждущие деканата.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -17,15 +19,49 @@ use serde::{Deserialize, Serialize};
 use crate::block::Block;
 use crate::chain::Blockchain;
 use crate::config::ChainConfig;
+use crate::transaction::SemesterPart;
+use crate::transcript::Profile;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudentInfo {
     pub name: String,
     pub student_id: String,
     pub requested_at: u64,
+    /// Группа, ЕНТ и прошлые семестры. В цепочке — только их хеш.
+    #[serde(default, skip_serializing_if = "Profile::is_empty")]
+    pub profile: Profile,
 }
 
 pub type Students = BTreeMap<String, StudentInfo>;
+
+/// Талон парковки: госномер к оплате. Хранится только у узла, принявшего
+/// оплату, — в цепочке госномеров нет.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkingTicket {
+    pub plate: String,
+    /// Когда узел принял оплату. Парковка считается с этого момента.
+    pub paid_at: u64,
+}
+
+/// id транзакции оплаты → талон.
+pub type ParkingTickets = BTreeMap<String, ParkingTicket>;
+
+/// Заявка на исправление оценки: преподаватель уже подписал, деканат ещё нет.
+/// Живёт вне цепочки, пока деканат её не одобрит или не отклонит.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectionRequest {
+    pub id: String,
+    pub student: String,
+    pub subject: String,
+    pub part: SemesterPart,
+    pub old_points: u32,
+    pub new_points: u32,
+    pub revision: u32,
+    pub reason: String,
+    pub teacher: String,
+    pub teacher_signature: String,
+    pub created_at: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct Storage {
@@ -47,6 +83,30 @@ impl Storage {
 
     fn issued_path(&self) -> PathBuf {
         self.dir.join("issued.json")
+    }
+
+    fn parking_path(&self) -> PathBuf {
+        self.dir.join("parking.json")
+    }
+
+    pub fn load_parking(&self) -> anyhow::Result<ParkingTickets> {
+        Ok(read_json(&self.parking_path())?.unwrap_or_default())
+    }
+
+    pub fn save_parking(&self, tickets: &ParkingTickets) -> anyhow::Result<()> {
+        write_json(&self.parking_path(), tickets)
+    }
+
+    fn corrections_path(&self) -> PathBuf {
+        self.dir.join("corrections.json")
+    }
+
+    pub fn load_corrections(&self) -> anyhow::Result<Vec<CorrectionRequest>> {
+        Ok(read_json(&self.corrections_path())?.unwrap_or_default())
+    }
+
+    pub fn save_corrections(&self, requests: &[CorrectionRequest]) -> anyhow::Result<()> {
+        write_json(&self.corrections_path(), requests)
     }
 
     /// Читает блоки без проверки. `None`, если файла ещё нет.

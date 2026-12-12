@@ -10,8 +10,12 @@
 //!   длинную корректную цепочку. Транзакции из проигравшей ветки
 //!   возвращаются в очередь.
 
+mod academic;
 mod admin;
 mod api;
+mod parking;
+mod records;
+mod stats;
 mod web;
 
 use std::collections::BTreeSet;
@@ -33,7 +37,7 @@ use crate::chain::Blockchain;
 use crate::config::{ChainConfig, NodeConfig};
 use crate::keys::KeyPair;
 use crate::lesson::Lessons;
-use crate::storage::{Storage, Students};
+use crate::storage::{CorrectionRequest, ParkingTickets, Storage, Students};
 use crate::time::{unix_now, unix_now_ms};
 use crate::transaction::Transaction;
 use crate::validation::{TxError, validate_tx};
@@ -52,9 +56,12 @@ pub struct Node {
     students: Mutex<Students>,
     lessons: Mutex<Lessons>,
     issued: Mutex<BTreeSet<String>>,
+    parking: Mutex<ParkingTickets>,
     storage: Storage,
     validator: Option<KeyPair>,
     teacher: Option<KeyPair>,
+    dean: Option<KeyPair>,
+    corrections: Mutex<Vec<CorrectionRequest>>,
     peers: Vec<Peer>,
     client: reqwest::Client,
     admin_password: Option<String>,
@@ -88,6 +95,12 @@ pub async fn run(config: NodeConfig) -> anyhow::Result<()> {
     let chain_config = Arc::new(ChainConfig::load(&config.genesis, &config.shop)?);
     let validator = config.validator_key.as_deref().map(KeyPair::load).transpose()?;
     let teacher = config.teacher_key.as_deref().map(KeyPair::load).transpose()?;
+    let dean = config.dean_key.as_deref().map(KeyPair::load).transpose()?;
+    if let Some(d) = &dean
+        && !chain_config.is_dean(&d.public_key())
+    {
+        bail!("ключа деканата «{}» нет в genesis.json", d.name());
+    }
     if let Some(v) = &validator
         && chain_config.validator(&v.public_key()).is_none()
     {
@@ -147,9 +160,12 @@ pub async fn run(config: NodeConfig) -> anyhow::Result<()> {
         students: Mutex::new(storage.load_students()?),
         lessons: Mutex::new(Lessons::default()),
         issued: Mutex::new(storage.load_issued()?),
+        parking: Mutex::new(storage.load_parking()?),
+        corrections: Mutex::new(storage.load_corrections()?),
         storage,
         validator,
         teacher,
+        dean,
         peers,
         client,
         admin_password: config.admin_password,
@@ -191,10 +207,18 @@ pub async fn run(config: NodeConfig) -> anyhow::Result<()> {
         }
     });
 
-    let admin = admin::routes().route_layer(middleware::from_fn_with_state(node.clone(), admin::auth));
+    let admin = admin::routes()
+        .merge(parking::admin_routes())
+        .merge(records::admin_routes())
+        .merge(academic::admin_routes())
+        .merge(stats::admin_routes())
+        .route_layer(middleware::from_fn_with_state(node.clone(), admin::auth));
     let app = Router::new()
         .merge(web::routes())
         .merge(api::routes())
+        .merge(parking::routes())
+        .merge(records::routes())
+        .merge(academic::routes())
         .merge(admin)
         .route("/p2p/tx", post(p2p_tx))
         .route("/p2p/block", post(p2p_block))
@@ -264,6 +288,20 @@ impl Node {
 
     fn issued(&self) -> MutexGuard<'_, BTreeSet<String>> {
         self.issued.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn parking_tickets(&self) -> MutexGuard<'_, ParkingTickets> {
+        self.parking.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn correction_requests(&self) -> MutexGuard<'_, Vec<CorrectionRequest>> {
+        self.corrections.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Состояние с учётом очереди: что увидит следующий блок.
+    fn pending_state(&self) -> crate::state::State {
+        let inner = self.lock();
+        inner.chain.pending_state(&inner.mempool)
     }
 
     fn validator_name(&self, key: &str) -> String {

@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: Тесты и clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Сборка
+        run: cargo build --locked
+      - name: Clippy (предупреждения — ошибка)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Тесты
+        run: cargo test --locked
+      - name: Синтаксис JS страниц
+        run: for f in web/*.js; do node --input-type=module --check < "$f"; done

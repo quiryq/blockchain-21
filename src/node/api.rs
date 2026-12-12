@@ -14,7 +14,7 @@ use super::Node;
 use crate::block::Block;
 use crate::keys::{is_valid_public_key, verify_signature};
 use crate::lesson::CheckinError;
-use crate::state::State as ChainState;
+use crate::state::{BADGES, State as ChainState};
 use crate::time::unix_now;
 use crate::transaction::{SemesterPart, Transaction, TxPayload, checkin_message, order_code};
 use crate::validation::{TxError, validate_chain};
@@ -66,6 +66,14 @@ impl From<CheckinError> for ApiError {
     }
 }
 
+/// QR-код в SVG.
+pub fn qr_svg(data: &str) -> String {
+    use qrcode::render::svg;
+    qrcode::QrCode::new(data.as_bytes())
+        .map(|code| code.render::<svg::Color>().min_dimensions(320, 320).quiet_zone(true).build())
+        .unwrap_or_default()
+}
+
 /// Внешний адрес узла для ссылок в QR: `public_url` из конфига, а если его
 /// нет — адрес, по которому пришёл запрос (через туннель это HTTPS-адрес).
 pub fn base_url(node: &Node, headers: &HeaderMap) -> String {
@@ -94,7 +102,14 @@ async fn info(State(node): State<Arc<Node>>) -> Json<Value> {
         "subjects": g.subjects,
         "semester_start": g.semester_start,
         "shop": node.config.shop.items,
+        "parking": node.config.parking(),
         "parts": SemesterPart::ALL.map(|p| json!({ "id": p, "label": p.label(), "max": p.max_points() })),
+        // Предметы преподавателя, чей ключ лежит на этом узле (для панели).
+        "my_subjects": node.teacher.as_ref().map(|t| {
+            node.config.teacher_subjects(&t.public_key()).iter().map(|s| s.id.clone()).collect::<Vec<_>>()
+        }),
+        "dean": node.dean.as_ref().map(|d| d.name()),
+        "deans": g.deans,
     }))
 }
 
@@ -158,14 +173,11 @@ async fn register(State(node): State<Arc<Node>>, Json(req): Json<RegisterRequest
         return Err(bad_request("этот ключ уже зарегистрирован"));
     }
     let mut students = node.students();
-    students.insert(
-        req.public_key.clone(),
-        crate::storage::StudentInfo {
-            name: name.to_owned(),
-            student_id: student_id.to_owned(),
-            requested_at: unix_now(),
-        },
-    );
+    // Повторная заявка с тем же ключом обновляет имя, но не стирает профиль.
+    let info = students.entry(req.public_key.clone()).or_default();
+    info.name = name.to_owned();
+    info.student_id = student_id.to_owned();
+    info.requested_at = unix_now();
     node.storage
         .save_students(&students)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
@@ -248,6 +260,8 @@ pub fn order_views(node: &Node, state: &ChainState, student: Option<&str>) -> Ve
 pub fn registration_status(node: &Node, chain_state: &ChainState, pending: &ChainState, key: &str) -> &'static str {
     if chain_state.is_registered(key) {
         "registered"
+    } else if pending.migrations.contains_key(key) {
+        "migrated"
     } else if pending.is_registered(key) {
         "approving"
     } else if node.students().contains_key(key) {
@@ -328,7 +342,52 @@ async fn student(State(node): State<Arc<Node>>, Path(key): Path<String>) -> ApiR
         "grades": grades,
         "attendance": attendance,
         "orders": order_views(&node, &pending, Some(&key)),
+        "parking": super::parking::sessions(&node, &pending, unix_now())
+            .into_iter()
+            .filter(|p| p.student == key)
+            .collect::<Vec<_>>(),
+        "badges": BADGES.iter().map(|b| json!({
+            "id": b.id,
+            "title": b.title,
+            "description": b.description,
+            "earned": s.badges.contains_key(b.id),
+            "block": s.badges.get(b.id).copied().flatten().map(|l| l.block),
+        })).collect::<Vec<_>>(),
+        "assignments": student_assignments(&node, &pending, &key),
+        // Сколько осталось товаров с ограниченным количеством.
+        "remaining": node.config.shop.items.iter().filter_map(|i| {
+            i.stock.map(|stock| (i.id.clone(), stock.saturating_sub(pending.sold.get(&i.id).copied().unwrap_or(0))))
+        }).collect::<std::collections::BTreeMap<_, _>>(),
+        "now": unix_now(),
     })))
+}
+
+/// Задания (ближайший дедлайн сверху) и сдачи этого студента.
+fn student_assignments(node: &Node, state: &ChainState, key: &str) -> Vec<Value> {
+    let mut list: Vec<_> = state.assignments.values().collect();
+    list.sort_by_key(|a| std::cmp::Reverse(a.deadline));
+    list.into_iter()
+        .map(|a| {
+            let submissions: Vec<Value> = state
+                .submissions
+                .iter()
+                .filter(|x| x.assignment == a.id && x.student == key)
+                .map(|x| json!({
+                    "file_hash": x.file_hash,
+                    "time": x.at.map(|l| l.timestamp),
+                    "block": x.at.map(|l| l.block),
+                    "on_time": x.on_time(a.deadline),
+                }))
+                .collect();
+            json!({
+                "id": a.id,
+                "subject": node.config.subject_name(&a.subject),
+                "title": a.title,
+                "deadline": a.deadline,
+                "submissions": submissions,
+            })
+        })
+        .collect()
 }
 
 // ---------- отметка на паре ----------
@@ -339,6 +398,9 @@ struct CheckinRequest {
     code: String,
     student: String,
     signature: String,
+    /// Координаты телефона — нужны, если у пары включена геозона.
+    #[serde(default)]
+    location: Option<crate::lesson::GeoPoint>,
 }
 
 /// Подпись верна, студент зарегистрирован, пара открыта, код свежий,
@@ -359,7 +421,7 @@ async fn checkin(State(node): State<Arc<Node>>, Json(req): Json<CheckinRequest>)
     let subject = {
         let mut lessons = node.lessons();
         let lesson = lessons.get_mut(&req.lesson_id)?;
-        lesson.checkin(&req.student, &req.code, &req.signature, unix_now())?;
+        lesson.checkin(&req.student, &req.code, &req.signature, req.location, unix_now())?;
         lesson.subject.clone()
     };
     let name = node.students().get(&req.student).map(|s| s.name.clone());

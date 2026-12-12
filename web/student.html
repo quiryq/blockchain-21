@@ -5,6 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>UniCoin</title>
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#2b59c3">
+  <link rel="icon" href="/static/icon-192.png">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="UniCoin">
 </head>
 <body>
   <header class="top">
@@ -29,6 +35,7 @@
           <input id="reg-name" required maxlength="100" autocomplete="name">
           <label for="reg-id">Номер студенческого</label>
           <input id="reg-id" required maxlength="30">
+          <p class="small muted">Сменили телефон или очистили браузер? Укажите тот же номер студенческого — преподаватель перенесёт баланс, оценки и бейджи на этот телефон.</p>
           <p></p>
           <button type="submit" class="big" id="reg-submit">Создать ключ и отправить заявку</button>
         </form>
@@ -56,8 +63,9 @@
     <div id="view-main" class="hidden">
       <nav class="tabs" style="margin: 0 -16px 16px; padding: 0 8px;">
         <button data-tab="home">Главная</button>
-        <button data-tab="grades">Оценки</button>
+        <button data-tab="grades">Учёба</button>
         <button data-tab="shop">Магазин</button>
+        <button data-tab="parking">Парковка</button>
       </nav>
 
       <section data-tab="home">
@@ -65,6 +73,11 @@
           <div class="muted small">Баланс</div>
           <div class="balance"><span id="balance">0</span> <span class="small muted">монет</span></div>
           <div id="pending-balance" class="small muted"></div>
+        </div>
+        <div class="card">
+          <h2>Бейджи</h2>
+          <p class="small muted">Выдаются автоматически по правилам. Их нельзя передать и нельзя купить.</p>
+          <div class="badges" id="badges"></div>
         </div>
         <div class="card">
           <h2>История</h2>
@@ -79,8 +92,40 @@
         </div>
         <div class="card">
           <h2>Посещаемость</h2>
-          <p class="muted small">Число посещённых пар по частям семестра: недели 1–7, 8–14 и до экзамена.</p>
+          <p class="muted small">Число посещённых пар по частям семестра: недели 1–7, 8–14 и до экзамена. Три пары подряд по одному предмету без пропусков — бонус +5 монет.</p>
           <div class="table-wrap"><table id="attendance"></table></div>
+        </div>
+        <div class="card">
+          <h2>Задания</h2>
+          <p class="small muted">Выберите файл — телефон посчитает его SHA-256 и отправит только хеш. Сам файл остаётся у вас; время сдачи фиксирует блок. Отправьте файл преподавателю как обычно — он сможет проверить, что это тот же файл.</p>
+          <div id="assignments"></div>
+        </div>
+        <div class="card">
+          <div class="row"><h2 class="spacer" style="margin:0">Транскрипт</h2><button class="secondary small" id="transcript-refresh">Обновить</button></div>
+          <div id="transcript"><p class="muted">Загрузка…</p></div>
+          <p></p>
+          <button class="secondary" id="transcript-share">QR для проверки транскрипта</button>
+          <div id="transcript-qr" class="hidden" style="margin-top:12px">
+            <p class="small muted">Покажите QR тому, кто проверяет (например, работодателю). Ссылка откроет транскрипт и сверит его с блокчейном. Она перестанет действовать, когда транскрипт изменится — например, появится новая оценка.</p>
+            <div class="reg-qr" id="transcript-qr-svg"></div>
+            <p class="mono small" id="transcript-url"></p>
+            <button class="small secondary" id="transcript-copy">Скопировать ссылку</button>
+          </div>
+        </div>
+      </section>
+
+      <section data-tab="parking">
+        <div class="card">
+          <h2>Парковка у университета</h2>
+          <p class="muted small">Оплата монетами. Госномер в блокчейн не записывается: его видит только узел, где вы платите. Если машина ещё стоит по прошлой оплате, новое время добавится в конец.</p>
+          <label for="plate">Госномер</label>
+          <input id="plate" placeholder="123ABC02" autocomplete="off" style="text-transform:uppercase">
+          <p class="small muted" id="parking-tariff"></p>
+          <div class="row" id="parking-options"></div>
+        </div>
+        <div class="card">
+          <h2>Мои парковки</h2>
+          <div id="parking-list"></div>
         </div>
       </section>
 

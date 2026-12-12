@@ -545,7 +545,7 @@ fn chain_with_other_genesis_or_shop_is_rejected() {
     let chain = net.with_students(&[&s]);
     // Те же ключи, но в магазине поменяли цену: genesis-блок уже другой.
     let mut shop = Shop::default_catalog();
-    shop.items.push(ShopItem { id: "pen".into(), name: "Ручка".into(), price: 5 });
+    shop.items.push(ShopItem { id: "pen".into(), name: "Ручка".into(), price: 5, stock: None });
     let other = unicoin::config::ChainConfig::new(net.config.genesis.clone(), shop).unwrap();
     assert_eq!(validate_chain(chain.blocks(), &other, NOW).unwrap_err(), ChainError::InvalidGenesis);
 }
