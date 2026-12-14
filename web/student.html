@@ -26,28 +26,34 @@
       <div class="card">
         <h2>Регистрация</h2>
         <p class="muted small">
-          Телефон создаст ключ, которым вы будете подписывать отметки на парах и покупки.
+          Телефон создаст ключ, которым вы будете подписывать отметки, заявки и платежи.
           Ключ хранится только в этом браузере и никуда не отправляется — на узел уходит
           только публичная часть. Имя в блокчейн не записывается.
         </p>
         <form id="register-form">
+          <label for="reg-kind">Кто вы</label>
+          <select id="reg-kind">
+            <option value="student">Студент</option>
+            <option value="employee">Сотрудник университета</option>
+          </select>
           <label for="reg-name">Имя и фамилия</label>
           <input id="reg-name" required maxlength="100" autocomplete="name">
-          <label for="reg-id">Номер студенческого</label>
+          <label for="reg-id" id="reg-id-label">Номер студенческого</label>
           <input id="reg-id" required maxlength="30">
-          <p class="small muted">Сменили телефон или очистили браузер? Укажите тот же номер студенческого — преподаватель перенесёт баланс, оценки и бейджи на этот телефон.</p>
+          <p class="small muted" id="reg-hint">Сменили телефон или очистили браузер? Укажите тот же номер студенческого — счёт, оценки и бейджи перенесут на этот телефон.</p>
           <p></p>
           <button type="submit" class="big" id="reg-submit">Создать ключ и отправить заявку</button>
         </form>
         <div id="reg-error" class="notice err hidden"></div>
       </div>
+      <p class="small muted" style="text-align:center">Учебная модель цифрового тенге. Настоящих денег здесь нет.</p>
     </div>
 
     <!-- Ожидание подтверждения -->
     <div id="view-waiting" class="hidden">
       <div class="card">
         <h2>Заявка отправлена</h2>
-        <p id="waiting-text">Преподаватель должен подтвердить регистрацию в панели. Страница обновится сама.</p>
+        <p id="waiting-text"></p>
         <p class="muted small">Ваш ключ: <span class="mono" id="waiting-key"></span></p>
       </div>
     </div>
@@ -61,38 +67,80 @@
 
     <!-- Основной экран -->
     <div id="view-main" class="hidden">
-      <nav class="tabs" style="margin: 0 -16px 16px; padding: 0 8px;">
+      <nav class="tabs phone-tabs">
         <button data-tab="home">Главная</button>
-        <button data-tab="grades">Учёба</button>
-        <button data-tab="shop">Магазин</button>
-        <button data-tab="parking">Парковка</button>
+        <button data-tab="study" data-student>Учёба</button>
+        <button data-tab="requests" data-student>Запросы</button>
+        <button data-tab="pay">Оплата</button>
+        <button data-tab="vote" data-student>Выборы</button>
       </nav>
 
       <section data-tab="home">
         <div class="card">
-          <div class="muted small">Баланс</div>
-          <div class="balance"><span id="balance">0</span> <span class="small muted">монет</span></div>
+          <div class="muted small">Баланс, цифровые тенге (учебная модель)</div>
+          <div class="balance" id="balance">0 ₸</div>
           <div id="pending-balance" class="small muted"></div>
+          <div class="purse" id="purse"></div>
+          <div class="row" style="margin-top:12px">
+            <button class="small" data-money="transfer">Перевести</button>
+            <button class="small secondary" data-money="receive">Получить</button>
+            <button class="small secondary" data-money="redeem">Вывести</button>
+          </div>
+          <form id="transfer-form" class="hidden money-form">
+            <h3>Перевод человеку</h3>
+            <label for="transfer-to">Ключ получателя (или отсканируйте камерой его QR)</label>
+            <input id="transfer-to" class="mono" maxlength="64" autocomplete="off" required>
+            <div class="small" id="transfer-name"></div>
+            <label for="transfer-amount">Сумма, ₸</label>
+            <input id="transfer-amount" type="number" min="1" step="1" inputmode="numeric" required>
+            <p class="small muted">Тенге за баллы и пары — маркированные: их можно потратить в магазине, на парковке и в университете, но нельзя перевести.</p>
+            <button type="submit">Подписать и перевести</button>
+          </form>
+          <div id="receive-box" class="hidden money-form">
+            <h3>Получить перевод</h3>
+            <p class="small muted">Отправитель сканирует QR обычной камерой — откроется форма перевода вам.</p>
+            <div class="reg-qr" id="receive-qr"></div>
+            <p class="mono small" id="receive-key"></p>
+            <button class="small secondary" type="button" id="receive-share">Отправить ссылку</button>
+          </div>
+          <form id="redeem-form" class="hidden money-form">
+            <h3>Вывести в обычные тенге</h3>
+            <label for="redeem-amount">Сумма, ₸</label>
+            <input id="redeem-amount" type="number" min="1" step="1" inputmode="numeric" required>
+            <p class="small muted">Цифровые тенге погашаются, столько же обычных придёт на банковский счёт. Здесь это модель: банка за ней нет.</p>
+            <button type="submit">Подписать и вывести</button>
+          </form>
         </div>
-        <div class="card">
+
+        <div class="card hidden" id="payslips-card">
+          <h2>Расчётные листы</h2>
+          <div id="payslips"></div>
+        </div>
+
+        <div class="card" data-student id="scholarship-card">
+          <h2>Стипендия</h2>
+          <div id="scholarship"></div>
+        </div>
+
+        <div class="card" data-student>
           <h2>Бейджи</h2>
           <p class="small muted">Выдаются автоматически по правилам. Их нельзя передать и нельзя купить.</p>
           <div class="badges" id="badges"></div>
         </div>
         <div class="card">
-          <h2>История</h2>
+          <h2>История счёта</h2>
           <div id="history"></div>
         </div>
       </section>
 
-      <section data-tab="grades">
+      <section data-tab="study">
         <div class="card">
           <h2>Оценки</h2>
           <div class="table-wrap"><table id="grades"></table></div>
         </div>
         <div class="card">
           <h2>Посещаемость</h2>
-          <p class="muted small">Число посещённых пар по частям семестра: недели 1–7, 8–14 и до экзамена. Три пары подряд по одному предмету без пропусков — бонус +5 монет.</p>
+          <p class="muted small" id="attendance-note"></p>
           <div class="table-wrap"><table id="attendance"></table></div>
         </div>
         <div class="card">
@@ -109,32 +157,47 @@
             <p class="small muted">Покажите QR тому, кто проверяет (например, работодателю). Ссылка откроет транскрипт и сверит его с блокчейном. Она перестанет действовать, когда транскрипт изменится — например, появится новая оценка.</p>
             <div class="reg-qr" id="transcript-qr-svg"></div>
             <p class="mono small" id="transcript-url"></p>
-            <button class="small secondary" id="transcript-copy">Скопировать ссылку</button>
+            <button class="small secondary" id="transcript-copy">Отправить ссылку</button>
           </div>
         </div>
       </section>
 
-      <section data-tab="parking">
+      <section data-tab="requests">
+        <div class="card" id="request-new">
+          <h2>Новый запрос</h2>
+          <p class="small muted">Каждый запрос исполняет смарт-контракт: его код лежит в блокчейне, и правила одинаковы для всех.</p>
+          <div id="request-list"></div>
+        </div>
+        <div class="card hidden" id="request-form-card">
+          <div class="row"><h2 class="spacer" style="margin:0" id="request-title"></h2><button class="small secondary" id="request-back">Назад</button></div>
+          <p class="small muted" id="request-summary"></p>
+          <form id="request-form"></form>
+        </div>
+        <div class="card hidden" id="documents-card">
+          <h2>Мои документы</h2>
+          <div id="documents"></div>
+        </div>
+        <div class="card">
+          <h2>Мои запросы</h2>
+          <div id="cases"></div>
+        </div>
+      </section>
+
+      <section data-tab="pay">
+        <div id="order-result" class="card hidden"></div>
+        <div class="card">
+          <h2>Магазин</h2>
+          <p class="muted small">Деньги уходят на счёт магазина. Покажите код заказа, чтобы получить товар.</p>
+          <div class="shop" id="shop"></div>
+        </div>
         <div class="card">
           <h2>Парковка у университета</h2>
-          <p class="muted small">Оплата монетами. Госномер в блокчейн не записывается: его видит только узел, где вы платите. Если машина ещё стоит по прошлой оплате, новое время добавится в конец.</p>
+          <p class="muted small">Госномер в блокчейн не записывается: его видит только узел, где вы платите. Если машина ещё стоит по прошлой оплате, новое время добавится в конец.</p>
           <label for="plate">Госномер</label>
           <input id="plate" placeholder="123ABC02" autocomplete="off" style="text-transform:uppercase">
           <p class="small muted" id="parking-tariff"></p>
           <div class="row" id="parking-options"></div>
-        </div>
-        <div class="card">
-          <h2>Мои парковки</h2>
-          <div id="parking-list"></div>
-        </div>
-      </section>
-
-      <section data-tab="shop">
-        <div id="order-result" class="card hidden"></div>
-        <div class="card">
-          <h2>Магазин</h2>
-          <p class="muted small">Монеты сжигаются при покупке. Покажите код заказа, чтобы получить товар.</p>
-          <div class="shop" id="shop"></div>
+          <div id="parking-list" style="margin-top:12px"></div>
         </div>
         <div class="card">
           <h2>Мои заказы</h2>
@@ -142,8 +205,22 @@
         </div>
       </section>
 
+      <section data-tab="vote">
+        <div id="elections"></div>
+        <div class="card">
+          <h2>Почему голос тайный</h2>
+          <ol class="small">
+            <li>Телефон создаёт одноразовый ключ и отправляет его избиркому «в конверте» — зашифрованным случайным числом.</li>
+            <li>Избирком видит, что просит студент, и подписывает конверт, не зная, что внутри.</li>
+            <li>Телефон достаёт подписанный ключ и голосует с него. Сеть видит: голосует студент с правом голоса. Кто именно — не видит никто.</li>
+          </ol>
+          <p class="small muted">Это учебная модель: узел, через который вы голосуете, технически видит адрес телефона. В настоящих выборах голос отправляют через анонимную сеть.</p>
+        </div>
+      </section>
+
       <p class="small muted" style="text-align:center">
         Ключ: <span class="mono" id="my-key"></span> ·
+        <a href="/explorer" target="_blank">обозреватель</a> ·
         <a href="#" id="forget">забыть ключ</a>
       </p>
     </div>

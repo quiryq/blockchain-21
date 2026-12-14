@@ -1,10 +1,10 @@
-// Статистика в панели: плитки с главными числами, монеты по дням,
+// Статистика в кабинетах: плитки с главными числами, тенге по дням, заявки,
 // посещаемость по предметам, итоговые оценки. Графики — простой SVG.
 // Цвета рядов (--series-1/2) проверены валидатором палитры для обоих тем;
 // у оранжевого в светлой теме контраст ниже 3:1, поэтому к каждому графику
 // есть табличный вид, а значения подписаны или показаны в подсказке.
 
-import { api, esc } from '/static/common.js';
+import { api, esc, tenge } from '/static/common.js';
 
 const num = (n) => Number(n || 0).toLocaleString('ru-RU');
 
@@ -58,10 +58,10 @@ function wireTooltips(root) {
   });
 }
 
-/// Монеты по дням: два ряда столбиков рядом (начислено / потрачено).
+/// Тенге по дням: два ряда столбиков рядом (начислено / потрачено).
 function dailyChart(daily, W) {
-  if (!daily.length) return '<p class="muted">Пока нет движений монет.</p>';
-  const H = 220, left = 44, bottom = 28, top = 12;
+  if (!daily.length) return '<p class="muted">Пока нет движений денег.</p>';
+  const H = 220, left = 60, bottom = 28, top = 12;
   const max = niceMax(Math.max(...daily.map((d) => Math.max(d.issued, d.spent))));
   const band = (W - left) / daily.length;
   const bw = Math.min(24, (band - 12) / 2);
@@ -72,7 +72,7 @@ function dailyChart(daily, W) {
   const bars = daily.map((d, i) => {
     const cx = left + band * i + band / 2;
     const x1 = cx - bw - 1, x2 = cx + 1; // 2px зазор между столбиками
-    const tipText = `<b>${esc(d.day)}</b><br>Начислено: ${num(d.issued)}<br>Потрачено: ${num(d.spent)}`;
+    const tipText = `<b>${esc(d.day)}</b><br>Начислено: ${tenge(d.issued)}<br>Потрачено: ${tenge(d.spent)}`;
     return `<g>
       <path d="${colPath(x1, y(d.issued), bw, y(0) - y(d.issued))}" class="s1"/>
       <path d="${colPath(x2, y(d.spent), bw, y(0) - y(d.spent))}" class="s2"/>
@@ -82,14 +82,14 @@ function dailyChart(daily, W) {
   }).join('');
   return `<div class="chart">
       <div class="legend"><span><i class="sw s1"></i>Начислено</span><span><i class="sw s2"></i>Потрачено</span></div>
-      <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Монеты по дням: начислено и потрачено">
+      <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Тенге по дням: начислено и потрачено">
         ${grid}<line x1="${left}" x2="${W}" y1="${y(0)}" y2="${y(0)}" class="axis"/>${bars}
       </svg>
       <div class="chart-tip" hidden></div>
     </div>
     <details><summary class="small muted">Таблицей</summary><table>
       <tr><th>День</th><th>Начислено</th><th>Потрачено</th></tr>
-      ${daily.map((d) => `<tr><td>${esc(d.day)}</td><td>${num(d.issued)}</td><td>${num(d.spent)}</td></tr>`).join('')}
+      ${daily.map((d) => `<tr><td>${esc(d.day)}</td><td>${tenge(d.issued)}</td><td>${tenge(d.spent)}</td></tr>`).join('')}
     </table></details>`;
 }
 
@@ -120,7 +120,7 @@ function attendanceChart(subjects, W) {
 
 /// Итоговые оценки по всем завершённым предметам: столбик на букву.
 function lettersChart(subjects, W) {
-  const totals = { A: 0, B: 0, C: 0, D: 0, F: 0 };
+  const totals = { A: 0, B: 0, C: 0, D: 0, FX: 0, F: 0 };
   subjects.forEach((s) => s.letters.forEach((l) => { totals[l.letter] += l.count; }));
   const entries = Object.entries(totals);
   const sum = entries.reduce((a, [, c]) => a + c, 0);
@@ -149,26 +149,30 @@ function lettersChart(subjects, W) {
 
 export async function renderStats(root) {
   const s = await api('/api/admin/stats');
-  const c = s.coins;
+  const c = s.money;
   // Рисуем в реальную ширину карточки (минус её поля), без растягивания:
   // иначе столбики и подписи раздувались бы вместе с экраном.
   const W = Math.max(320, Math.floor((root.clientWidth || 672) - 34));
   root.innerHTML = `
     <div class="stat-row">
-      ${tile('Монет на руках у студентов', num(c.balance), `начислено ${num(c.issued)} · списано ${num(c.spent)}`, true)}
+      ${tile('На счетах студентов', tenge(c.balance), `начислено ${tenge(c.issued)} · потрачено ${tenge(c.spent)}`, true)}
       ${tile('Студентов', num(s.students))}
       ${tile('Пар проведено', num(s.lessons))}
-      ${tile('Потрачено в магазине', num(c.shop))}
-      ${tile('На парковку', num(c.parking))}
+      ${tile('Потрачено в магазине', tenge(c.shop))}
+      ${tile('На парковку', tenge(c.parking))}
       ${tile('Сдач заданий', num(s.submissions), `заданий: ${num(s.assignments)}`)}
     </div>
-    <div class="card"><h2>Монеты по дням</h2>${dailyChart(s.daily, W)}</div>
+    <div class="card"><h2>Заявки по смарт-контрактам</h2>${s.cases.length ? `<div class="table-wrap"><table>
+      <tr><th>Контракт</th><th>Всего</th><th>Закрыто</th><th>Просрочено отделом</th></tr>
+      ${s.cases.map((x) => `<tr><td>${esc(x.title)}</td><td>${num(x.total)}</td><td>${num(x.closed)}</td><td>${num(x.overdue)}</td></tr>`).join('')}
+    </table></div>` : '<p class="muted">Заявок пока не было.</p>'}</div>
+    <div class="card"><h2>Тенге студентов по дням</h2>${dailyChart(s.daily, W)}</div>
     <div class="card"><h2>Посещаемость по предметам</h2>${attendanceChart(s.subjects, W)}</div>
     <div class="card"><h2>Итоговые оценки</h2>
       <p class="small muted">Предметы, по которым стоят все три оценки, по шкале РК.</p>
       ${lettersChart(s.subjects, W)}
       <details><summary class="small muted">Таблицей по предметам</summary><div class="table-wrap"><table>
-        <tr><th>Предмет</th><th>Пар</th><th>Отметок</th><th>В среднем на паре</th><th>Завершили</th><th>Средний балл</th><th>A</th><th>B</th><th>C</th><th>D</th><th>F</th></tr>
+        <tr><th>Предмет</th><th>Пар</th><th>Отметок</th><th>В среднем на паре</th><th>Завершили</th><th>Средний балл</th><th>A</th><th>B</th><th>C</th><th>D</th><th>FX</th><th>F</th></tr>
         ${s.subjects.map((x) => `<tr><td>${esc(x.name)}</td><td>${x.lessons}</td><td>${x.visits}</td>
           <td>${x.avg_per_lesson == null ? '—' : x.avg_per_lesson.toFixed(1)}</td><td>${x.completed}</td>
           <td>${x.average == null ? '—' : x.average.toFixed(1)}</td>${x.letters.map((l) => `<td>${l.count}</td>`).join('')}</tr>`).join('')}

@@ -1,4 +1,4 @@
-//! Парковка за монеты: оплата с телефона, талоны и проверка по госномеру.
+//! Парковка за цифровые тенге: оплата с телефона, талоны и проверка по госномеру.
 //!
 //! Оплата — транзакция `Parking`, подписанная студентом. Госномер в цепочку
 //! не попадает: узел, принявший оплату, хранит его в `parking.json`
@@ -9,14 +9,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Json, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{Extension, Json, Query, State};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Node;
-use super::api::{ApiError, ApiResult, bad_request};
+use super::api::{ApiResult, bad_request, internal};
+use super::cabinet::Me;
 use crate::state::State as ChainState;
 use crate::storage::ParkingTicket;
 use crate::time::unix_now;
@@ -149,15 +149,10 @@ async fn pay(State(node): State<Arc<Node>>, Json(req): Json<PayRequest>) -> ApiR
     {
         let mut tickets = node.parking_tickets();
         tickets.insert(id.clone(), ParkingTicket { plate: plate.clone(), paid_at: now });
-        node.storage
-            .save_parking(&tickets)
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        node.storage.save_parking(&tickets).map_err(internal)?;
     }
     node.log(format!("оплачена парковка {plate} на {} ч", req.hours));
-    let pending = {
-        let inner = node.lock();
-        inner.chain.pending_state(&inner.mempool)
-    };
+    let pending = node.pending_state();
     let session = sessions(&node, &pending, now).into_iter().find(|s| s.id == id);
     Ok(Json(json!({ "id": id, "plate": plate, "session": session })))
 }
@@ -167,16 +162,14 @@ struct ListQuery {
     plate: Option<String>,
 }
 
-/// Парковки для панели. С `?plate=` — только эта машина (проверка охраной).
-async fn list(State(node): State<Arc<Node>>, Query(q): Query<ListQuery>) -> ApiResult<Value> {
+/// Парковки для кабинета. С `?plate=` — только эта машина (проверка охраной).
+async fn list(State(node): State<Arc<Node>>, Extension(me): Me, Query(q): Query<ListQuery>) -> ApiResult<Value> {
+    me.require(&["merchant", "rector"])?;
     let filter = match q.plate.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
         Some(raw) => Some(normalize_plate(raw).ok_or_else(|| bad_request("неверный госномер"))?),
         None => None,
     };
-    let pending = {
-        let inner = node.lock();
-        inner.chain.pending_state(&inner.mempool)
-    };
+    let pending = node.pending_state();
     let now = unix_now();
     let list: Vec<Value> = sessions(&node, &pending, now)
         .into_iter()

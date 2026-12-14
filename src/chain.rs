@@ -9,7 +9,8 @@ use crate::config::ChainConfig;
 use crate::keys::KeyPair;
 use crate::state::State;
 use crate::transaction::Transaction;
-use crate::validation::{BlockError, ChainError, TxError, validate_block, validate_chain, validate_tx};
+use crate::time::unix_now;
+use crate::validation::{BlockError, ChainError, TxError, check_tx, validate_block, validate_chain};
 
 /// Цепочка всегда непуста и корректна: начинается с genesis, а каждый блок
 /// прошёл [`validate_block`]. Состояние после последнего блока хранится
@@ -29,7 +30,7 @@ impl Blockchain {
     pub fn new(config: Arc<ChainConfig>) -> Self {
         Blockchain {
             blocks: vec![Block::genesis(&config)],
-            state: State::default(),
+            state: State::genesis(&config),
             config,
         }
     }
@@ -59,15 +60,27 @@ impl Blockchain {
     /// Состояние с учётом очереди: что будет, если все корректные
     /// транзакции из неё попадут в следующий блок.
     pub fn pending_state(&self, queue: &[Transaction]) -> State {
-        let mut state = self.state.clone();
+        let mut state = self.state_at(unix_now());
         split_valid(&mut state, queue.to_vec(), &self.config);
+        state
+    }
+
+    /// Состояние, в котором «сейчас» — `now` (но не раньше последнего блока):
+    /// по этому времени контракты считают сроки.
+    fn state_at(&self, now: u64) -> State {
+        let mut state = self.state.clone();
+        state.now = now.max(self.tip().timestamp);
         state
     }
 
     /// Делит очередь на транзакции, которые ещё могут попасть в блок,
     /// и те, что уже никогда не пройдут проверку (например, уже в цепочке).
     pub fn split_queue(&self, queue: Vec<Transaction>) -> SplitQueue {
-        let mut state = self.state.clone();
+        self.split_queue_at(queue, unix_now())
+    }
+
+    fn split_queue_at(&self, queue: Vec<Transaction>, now: u64) -> SplitQueue {
+        let mut state = self.state_at(now);
         split_valid(&mut state, queue, &self.config)
     }
 
@@ -82,7 +95,7 @@ impl Blockchain {
     /// проходят проверку по порядку. `None`, если таких нет: пустые блоки
     /// не создаются. Блок в цепочку не добавляется.
     pub fn build_block(&self, key: &KeyPair, slot: u64, timestamp: u64, queue: Vec<Transaction>) -> Option<Block> {
-        let (accepted, _) = self.split_queue(queue);
+        let (accepted, _) = self.split_queue_at(queue, timestamp);
         if accepted.is_empty() {
             return None;
         }
@@ -125,11 +138,8 @@ fn split_valid(state: &mut State, queue: Vec<Transaction>, config: &ChainConfig)
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     for tx in queue {
-        match validate_tx(&tx, state, config) {
-            Ok(()) => {
-                state.apply(&tx, config, None);
-                accepted.push(tx);
-            }
+        match check_tx(&tx, state, config).and_then(|()| state.apply(&tx, config, None)) {
+            Ok(()) => accepted.push(tx),
             Err(error) => rejected.push((tx, error)),
         }
     }

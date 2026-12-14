@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UniCoin · подпись партнёра</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" href="/static/icon-192.png">
+</head>
+<body>
+  <header class="top">
+    <h1>Подпись меморандума</h1>
+    <span class="sub">UniCoin · учебная модель</span>
+  </header>
+  <main class="narrow">
+    <div class="card" id="memo"><p class="muted">Загрузка…</p></div>
+    <form class="card hidden" id="sign">
+      <h2>Ваша подпись</h2>
+      <label for="file">Файл меморандума, который вам прислал университет</label>
+      <input type="file" id="file" required>
+      <div id="file-result"></div>
+      <label for="person">Кто подписывает: имя и должность</label>
+      <input id="person" maxlength="120" required>
+      <p class="small muted">Браузер создаст ключ вашей организации и подпишет им меморандум. Имя и должность запишутся в блокчейн и будут видны всем.</p>
+      <button type="submit" class="big" id="submit" disabled>Подписать</button>
+    </form>
+  </main>
+  <script type="module">
+    import { api, $, esc, fmtDate, sha256File, toast } from '/static/common.js';
+    import { generateIdentity, loadItem, saveItem, signTx } from '/static/crypto.js';
+    const id = new URLSearchParams(location.search).get('c') || '';
+    // Секрет приглашения стоит после #: в журналы серверов он не попадает.
+    const invite = location.hash.slice(1);
+    let memo = null;
+
+    async function load() {
+      memo = await api(`/api/verify/case?c=${encodeURIComponent(id)}`);
+      const signed = memo.signed_by.includes('Партнёр');
+      $('#memo').innerHTML = `
+        <div class="notice ${memo.active ? 'ok' : ''}"><b>${esc(memo.status)}</b></div>
+        <h2>${esc(memo.title)}</h2>
+        <table>
+          <tr><td class="muted">Партнёр</td><td>${esc(memo.partner || '—')}</td></tr>
+          <tr><td class="muted">Уже подписали</td><td>${memo.signed_by.map(esc).join(', ')}</td></tr>
+          <tr><td class="muted">Действует до</td><td>${fmtDate(memo.valid_to)}</td></tr>
+        </table>
+        ${signed ? `<p><a href="/verify?c=${esc(id)}">Открыть страницу проверки</a></p>` : ''}
+        ${!signed && !invite ? '<div class="notice warn">В ссылке нет приглашения. Попросите у университета полную ссылку.</div>' : ''}`;
+      $('#sign').classList.toggle('hidden', signed || !invite || memo.kind !== 'memo');
+    }
+
+    let fileHash = null;
+    $('#file').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      fileHash = await sha256File(file);
+      const same = fileHash === memo.file_hash;
+      $('#submit').disabled = !same;
+      $('#file-result').innerHTML = `<div class="notice ${same ? 'ok' : 'err'}">${same
+        ? 'Это тот же файл, который подписал университет.'
+        : 'Файл отличается от подписанного университетом. Подписывать его нельзя.'}</div>`;
+    });
+
+    $('#sign').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      $('#submit').disabled = true;
+      try {
+        let key = await loadItem(`partner:${id}`);
+        if (!key) { key = await generateIdentity(); await saveItem(`partner:${id}`, key); }
+        const args = { invite, file_hash: fileHash, person: $('#person').value.trim() };
+        const tx = await signTx(key, { type: 'CallCase', case: id, action: 'sign', args, nonce: 1 });
+        await api('/api/tx', { method: 'POST', body: { tx } });
+        toast('Меморандум подписан');
+        await load();
+      } catch (ex) {
+        toast(ex.message, true);
+        $('#submit').disabled = false;
+      }
+    });
+
+    load().catch((e) => { $('#memo').innerHTML = `<div class="notice err">${esc(e.message)}</div>`; });
+  </script>
+</body>
+</html>

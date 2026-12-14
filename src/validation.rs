@@ -7,9 +7,11 @@ use thiserror::Error;
 
 use crate::block::Block;
 use crate::config::{ChainConfig, is_valid_id};
+use crate::contract::{MAX_CODE, valid_args};
 use crate::keys::{is_valid_public_key, verify_signature};
+use crate::money::{Shortage, controls, institution};
 use crate::short;
-use crate::state::{Location, State, StudentState};
+use crate::state::{Location, State};
 use crate::time::parse_date;
 use crate::transaction::{
     Mark, SemesterPart, Transaction, TxPayload, checkin_message, correction_message, is_hex_hash, is_valid_code,
@@ -24,8 +26,28 @@ pub enum TxError {
     NotTeacher { kind: &'static str },
     #[error("предмет «{0}» ведёт другой преподаватель")]
     NotTeacherOfSubject(String),
-    #[error("тратить монеты может только зарегистрированный студент")]
+    #[error("тратить тенге может только зарегистрированный студент или сотрудник")]
     NotStudent,
+    #[error("{kind} может подписать только {who}")]
+    NotAllowed { kind: &'static str, who: &'static str },
+    #[error("{0}")]
+    Money(Shortage),
+    #[error("сумма должна быть от 1 до 1 000 000 000 000 ₸")]
+    InvalidAmount,
+    #[error("неверный номер выпуска: ожидался {expected}, получен {got}")]
+    InvalidSerial { expected: u64, got: u64 },
+    #[error("получатель не зарегистрирован")]
+    UnknownRecipient,
+    #[error("нельзя перевести самому себе")]
+    SelfTransfer,
+    #[error("такого контракта нет")]
+    UnknownContract,
+    #[error("такого дела нет")]
+    UnknownCase,
+    #[error("срок в деле ещё не наступил")]
+    NotDue,
+    #[error("{0}")]
+    Contract(String),
     #[error("парковку можно оплатить на {allowed} ч, а не на {got}")]
     InvalidParkingHours { got: u32, allowed: String },
     #[error("неверный публичный ключ студента")]
@@ -54,9 +76,7 @@ pub enum TxError {
     UnknownItem(String),
     #[error("цена не совпадает с каталогом: в каталоге {expected}, в покупке {got}")]
     PriceMismatch { expected: u64, got: u64 },
-    #[error("недостаточно монет: на счёте {balance}, нужно {price}")]
-    InsufficientFunds { balance: u64, price: u64 },
-    #[error("неверный nonce покупки: ожидался {expected}, получен {got}")]
+    #[error("неверный номер операции: ожидался {expected}, получен {got}")]
     InvalidNonce { expected: u64, got: u64 },
     #[error("неверная версия профиля: ожидалась {expected}, получена {got}")]
     InvalidProfileVersion { expected: u64, got: u64 },
@@ -64,9 +84,9 @@ pub enum TxError {
     OutOfStock(String),
     #[error("ключ перенесён на новый телефон и больше не используется")]
     KeyMigrated,
-    #[error("{kind} может подписать только учебная часть деканата")]
+    #[error("{kind} может подписать только офис регистратора")]
     NotDean { kind: &'static str },
-    #[error("{kind} может подписать только преподаватель или учебная часть")]
+    #[error("{kind} может подписать только преподаватель или офис регистратора")]
     NotTeacherOrDean { kind: &'static str },
     #[error("оценка за «{part}» ещё не поставлена — исправлять нечего")]
     GradeNotSet { part: &'static str },
@@ -114,6 +134,8 @@ pub enum BlockError {
     Empty,
     #[error("транзакция #{position}: {error}")]
     InvalidTransaction { position: usize, error: TxError },
+    #[error("деньги не сходятся: на счетах и в контрактах {found} ₸, а выпущено минус погашено {expected} ₸")]
+    MoneyMismatch { found: u64, expected: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -128,8 +150,23 @@ pub enum ChainError {
     InvalidBlock { position: usize, error: BlockError },
 }
 
-/// Проверяет транзакцию относительно текущего состояния.
+/// Больше этого за одну операцию не выпускается и не переводится.
+const MAX_AMOUNT: u64 = 1_000_000_000_000;
+
+/// Полная проверка: правила [`check_tx`] и пробный запуск на копии состояния
+/// (у смарт-контрактов итог известен только после выполнения).
 pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Result<(), TxError> {
+    check_tx(tx, state, config)?;
+    match &tx.payload {
+        TxPayload::DeployContract { .. } | TxPayload::OpenCase { .. } | TxPayload::CallCase { .. } => {
+            state.clone().apply(tx, config, None)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Правила, которые видны без выполнения контракта: подпись, права, суммы.
+pub fn check_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Result<(), TxError> {
     if !tx.verify() {
         return Err(TxError::InvalidSignature);
     }
@@ -140,6 +177,39 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
             Err(TxError::NotTeacher { kind: tx.kind() })
         }
     };
+    let require_teacher_or_dean = || {
+        if config.is_teacher(&tx.signer) || config.is_dean(&tx.signer) {
+            Ok(())
+        } else {
+            Err(TxError::NotTeacher { kind: tx.kind() })
+        }
+    };
+    let require_role = |role: &str, who: &'static str| {
+        if config.has_role(&tx.signer, role) {
+            Ok(())
+        } else {
+            Err(TxError::NotAllowed { kind: tx.kind(), who })
+        }
+    };
+    let check_amount = |amount: u64| {
+        if (1..=MAX_AMOUNT).contains(&amount) {
+            Ok(())
+        } else {
+            Err(TxError::InvalidAmount)
+        }
+    };
+    let check_nonce = |nonce: u64| {
+        let expected = state.nonce(&tx.signer) + 1;
+        if nonce == expected {
+            Ok(())
+        } else {
+            Err(TxError::InvalidNonce { expected, got: nonce })
+        }
+    };
+    let check_funds = |account: &str, amount: u64, marked: bool| {
+        state.ledger.check(account, amount, marked).map_err(TxError::Money)
+    };
+    let require_person = || if state.is_person(&tx.signer) { Ok(()) } else { Err(TxError::NotStudent) };
     let require_student = |key: &str| {
         if state.is_registered(key) {
             Ok(())
@@ -150,11 +220,11 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
 
     match &tx.payload {
         TxPayload::RegisterStudent { student } => {
-            require_teacher()?;
+            require_teacher_or_dean()?;
             if !is_valid_public_key(student) {
                 return Err(TxError::InvalidStudentKey);
             }
-            if state.is_registered(student) {
+            if state.is_person(student) {
                 return Err(TxError::AlreadyRegistered);
             }
             if state.migrations.contains_key(student) {
@@ -229,7 +299,7 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
         }
 
         TxPayload::Purchase { item, price, nonce } => {
-            let student = spender(tx, state)?;
+            require_person()?;
             let Some(catalog) = config.item(item) else {
                 return Err(TxError::UnknownItem(item.clone()));
             };
@@ -244,11 +314,12 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
             {
                 return Err(TxError::OutOfStock(catalog.name.clone()));
             }
-            check_nonce_and_balance(student, *nonce, *price)?;
+            check_nonce(*nonce)?;
+            check_funds(&tx.signer, *price, true)?;
         }
 
         TxPayload::Parking { hours, price, nonce } => {
-            let student = spender(tx, state)?;
+            require_person()?;
             let tariff = config.parking();
             if !tariff.hours.contains(hours) {
                 let allowed: Vec<String> = tariff.hours.iter().map(u32::to_string).collect();
@@ -261,7 +332,8 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
             if *price != expected {
                 return Err(TxError::PriceMismatch { expected, got: *price });
             }
-            check_nonce_and_balance(student, *nonce, *price)?;
+            check_nonce(*nonce)?;
+            check_funds(&tx.signer, *price, true)?;
         }
 
         TxPayload::ProfileAnchor {
@@ -269,7 +341,7 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
             profile_hash,
             version,
         } => {
-            require_teacher()?;
+            require_teacher_or_dean()?;
             require_student(student)?;
             let is_hash = profile_hash.len() == 64
                 && profile_hash.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
@@ -356,7 +428,9 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
         }
 
         TxPayload::Submission { assignment, file_hash } => {
-            spender(tx, state)?;
+            if !state.is_registered(&tx.signer) {
+                return Err(TxError::NotStudent);
+            }
             if !state.assignments.contains_key(assignment) {
                 return Err(TxError::UnknownAssignment(assignment.clone()));
             }
@@ -380,34 +454,111 @@ pub fn validate_tx(tx: &Transaction, state: &State, config: &ChainConfig) -> Res
             if !is_valid_public_key(new) || new == old {
                 return Err(TxError::InvalidStudentKey);
             }
-            if state.is_registered(new) {
+            if state.is_person(new) {
                 return Err(TxError::AlreadyRegistered);
             }
             if state.migrations.contains_key(new) {
                 return Err(TxError::KeyMigrated);
             }
         }
-    }
-    Ok(())
-}
 
-/// Тратить монеты (покупка, парковка) может только зарегистрированный студент.
-fn spender<'a>(tx: &Transaction, state: &'a State) -> Result<&'a StudentState, TxError> {
-    state.student(&tx.signer).ok_or(TxError::NotStudent)
-}
+        // ---------- цифровой тенге ----------
+        TxPayload::Issue { amount, serial, basis } => {
+            require_role("issuer", "эмитент — Нацбанк (модель)")?;
+            check_amount(*amount)?;
+            let expected = state.ledger.issue_serial + 1;
+            if *serial != expected {
+                return Err(TxError::InvalidSerial { expected, got: *serial });
+            }
+            if basis.trim().is_empty() || basis.chars().count() > 200 {
+                return Err(TxError::InvalidField("basis"));
+            }
+        }
+        TxPayload::Redeem { account, amount, nonce } => {
+            if !controls(config, &tx.signer, account) {
+                return Err(TxError::NotAllowed { kind: tx.kind(), who: "владелец счёта" });
+            }
+            if institution(account).is_none() {
+                require_person()?;
+            }
+            check_amount(*amount)?;
+            check_nonce(*nonce)?;
+            check_funds(account, *amount, false)?;
+        }
+        TxPayload::Transfer { to, amount, nonce } => {
+            require_person()?;
+            check_amount(*amount)?;
+            if *to == tx.signer {
+                return Err(TxError::SelfTransfer);
+            }
+            // Организациям платят через покупки и контракты, а не переводом:
+            // так у каждого платежа есть назначение.
+            if !state.is_person(to) {
+                return Err(TxError::UnknownRecipient);
+            }
+            check_nonce(*nonce)?;
+            check_funds(&tx.signer, *amount, false)?;
+        }
+        TxPayload::RegisterEmployee { employee } => {
+            require_role("accountant", "бухгалтерия")?;
+            if !is_valid_public_key(employee) {
+                return Err(TxError::InvalidStudentKey);
+            }
+            if state.is_person(employee) {
+                return Err(TxError::AlreadyRegistered);
+            }
+            if state.migrations.contains_key(employee) {
+                return Err(TxError::KeyMigrated);
+            }
+        }
 
-/// Номер траты — прошлый + 1 (нумерация общая для покупок и парковки),
-/// и монет хватает.
-fn check_nonce_and_balance(student: &StudentState, nonce: u64, price: u64) -> Result<(), TxError> {
-    let expected = student.nonce + 1;
-    if nonce != expected {
-        return Err(TxError::InvalidNonce { expected, got: nonce });
-    }
-    if student.balance < price {
-        return Err(TxError::InsufficientFunds {
-            balance: student.balance,
-            price,
-        });
+        // ---------- смарт-контракты ----------
+        TxPayload::DeployContract { id, code, params, nonce } => {
+            require_role("rector", "ректорат")?;
+            if !is_valid_id(id) {
+                return Err(TxError::InvalidField("id"));
+            }
+            if code.len() > MAX_CODE || !valid_args(params) {
+                return Err(TxError::InvalidField("code"));
+            }
+            check_nonce(*nonce)?;
+        }
+        TxPayload::FundContract { contract, amount, nonce } => {
+            require_role("rector", "ректорат")?;
+            if !state.contracts.contains_key(contract) {
+                return Err(TxError::UnknownContract);
+            }
+            check_amount(*amount)?;
+            check_nonce(*nonce)?;
+            check_funds(crate::money::UNIVERSITY, *amount, true)?;
+        }
+        TxPayload::OpenCase { contract, args, nonce } => {
+            if !state.contracts.contains_key(contract) {
+                return Err(TxError::UnknownContract);
+            }
+            if !valid_args(args) {
+                return Err(TxError::InvalidField("args"));
+            }
+            check_nonce(*nonce)?;
+        }
+        TxPayload::CallCase { case, action, args, nonce } => {
+            if !state.cases.contains_key(case) {
+                return Err(TxError::UnknownCase);
+            }
+            if !is_valid_id(action) || !valid_args(args) {
+                return Err(TxError::InvalidField("args"));
+            }
+            check_nonce(*nonce)?;
+        }
+        TxPayload::RunDeadline { case, deadline } => {
+            require_role("validator", "валидатор")?;
+            let Some(c) = state.cases.get(case) else {
+                return Err(TxError::UnknownCase);
+            };
+            if c.closed || c.deadline != Some(*deadline) || *deadline > state.now {
+                return Err(TxError::NotDue);
+            }
+        }
     }
     Ok(())
 }
@@ -495,10 +646,17 @@ pub fn validate_block(
         timestamp: block.timestamp,
     });
     let mut state = state.clone();
+    state.now = block.timestamp;
     for (position, tx) in block.transactions.iter().enumerate() {
-        validate_tx(tx, &state, config)
+        check_tx(tx, &state, config)
+            .and_then(|()| state.apply(tx, config, at))
             .map_err(|error| BlockError::InvalidTransaction { position, error })?;
-        state.apply(tx, config, at);
+    }
+    if !state.money_is_conserved() {
+        return Err(BlockError::MoneyMismatch {
+            found: state.ledger.sum() + state.locked_money(),
+            expected: state.ledger.issued - state.ledger.redeemed,
+        });
     }
     Ok(state)
 }
@@ -511,7 +669,7 @@ pub fn validate_chain(blocks: &[Block], config: &ChainConfig, now: u64) -> Resul
     if *genesis != Block::genesis(config) {
         return Err(ChainError::InvalidGenesis);
     }
-    let mut state = State::default();
+    let mut state = State::genesis(config);
     let mut prev = genesis;
     for (i, block) in rest.iter().enumerate() {
         state = validate_block(block, prev, &state, config, now)

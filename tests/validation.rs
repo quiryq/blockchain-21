@@ -5,8 +5,9 @@ mod common;
 use common::*;
 use unicoin::block::Block;
 use unicoin::chain::Blockchain;
-use unicoin::config::{Shop, ShopItem};
+use unicoin::config::ShopItem;
 use unicoin::keys::KeyPair;
+use unicoin::money::Shortage;
 use unicoin::storage::Storage;
 use unicoin::transaction::{SemesterPart, Transaction, TxPayload};
 use unicoin::validation::{BlockError, ChainError, TxError, validate_block, validate_chain, validate_tx};
@@ -20,7 +21,7 @@ fn block_error(net: &Net, chain: &Blockchain, block: &Block) -> BlockError {
 }
 
 fn balance(chain: &Blockchain, student: &KeyPair) -> u64 {
-    chain.state().student(&student.public_key()).map_or(0, |s| s.balance)
+    chain.state().balance(&student.public_key())
 }
 
 // ---------- общее для всех транзакций ----------
@@ -286,7 +287,7 @@ fn purchase_without_enough_coins_is_rejected() {
     let chain = net.with_coins(&s, 66);
     assert_eq!(
         check(&net, &chain, &purchase(&s, "hoodie", 300, 1)),
-        Err(TxError::InsufficientFunds { balance: 66, price: 300 })
+        Err(TxError::Money(Shortage { available: 66, total: 66, need: 300 }))
     );
 }
 
@@ -517,7 +518,7 @@ fn validate_chain_rebuilds_state() {
     let mut chain = net.with_coins(&s, 50);
     net.commit(&mut chain, vec![purchase(&s, "coffee", 20, 1)]);
     let state = validate_chain(chain.blocks(), &net.config, NOW).unwrap();
-    assert_eq!(state.student(&s.public_key()).unwrap().balance, 30);
+    assert_eq!(state.balance(&s.public_key()), 30);
     assert_eq!(state.orders.len(), 1);
 }
 
@@ -544,7 +545,7 @@ fn chain_with_other_genesis_or_shop_is_rejected() {
     let s = KeyPair::generate("s");
     let chain = net.with_students(&[&s]);
     // Те же ключи, но в магазине поменяли цену: genesis-блок уже другой.
-    let mut shop = Shop::default_catalog();
+    let mut shop = catalog();
     shop.items.push(ShopItem { id: "pen".into(), name: "Ручка".into(), price: 5, stock: None });
     let other = unicoin::config::ChainConfig::new(net.config.genesis.clone(), shop).unwrap();
     assert_eq!(validate_chain(chain.blocks(), &other, NOW).unwrap_err(), ChainError::InvalidGenesis);

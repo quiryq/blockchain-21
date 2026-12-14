@@ -1,4 +1,4 @@
-//! Статистика для панели: монеты, посещаемость по предметам, оценки.
+//! Статистика для кабинетов: тенге, посещаемость по предметам, оценки.
 //! Считается по подтверждённой цепочке, без очереди.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +18,26 @@ pub fn admin_routes() -> Router<Arc<Node>> {
     Router::new().route("/api/admin/stats", get(stats))
 }
 
+const LETTERS: [&str; 6] = ["A", "B", "C", "D", "FX", "F"];
+
+/// Заявки по контрактам: сколько всего, сколько закрыто и сколько просрочено.
+fn case_stats(state: &crate::state::State) -> Vec<Value> {
+    state
+        .contracts
+        .values()
+        .map(|c| {
+            let cases = || state.cases.values().filter(|x| x.contract == c.id);
+            json!({
+                "title": c.current().title,
+                "total": cases().count(),
+                "closed": cases().filter(|x| x.closed).count(),
+                "overdue": cases().filter(|x| x.data["overdue"] == true).count(),
+            })
+        })
+        .filter(|v| v["total"] != 0)
+        .collect()
+}
+
 async fn stats(State(node): State<Arc<Node>>) -> Json<Value> {
     let (blocks, state) = {
         let inner = node.lock();
@@ -25,11 +45,11 @@ async fn stats(State(node): State<Arc<Node>>) -> Json<Value> {
     };
     let config = &node.config;
 
-    // Монеты: начислено и списано по истории, по дням.
+    // Тенге студентов: начислено и потрачено по истории счетов, по дням.
     let (mut issued, mut spent) = (0i64, 0i64);
     let mut daily: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-    for s in state.students.values() {
-        for h in &s.history {
+    for key in state.students.keys() {
+        for h in state.ledger.history.get(key).into_iter().flatten() {
             let day = h.at.map(|a| date_of(a.timestamp));
             if h.amount > 0 {
                 issued += h.amount;
@@ -73,7 +93,7 @@ async fn stats(State(node): State<Arc<Node>>) -> Json<Value> {
         .iter()
         .map(|subj| {
             let (count, visits, manual, unique) = lessons.remove(subj.id.as_str()).unwrap_or_default();
-            let mut letters: BTreeMap<char, u32> = ['A', 'B', 'C', 'D', 'F'].map(|c| (c, 0)).into();
+            let mut letters: BTreeMap<&str, u32> = LETTERS.map(|c| (c, 0)).into();
             let mut totals = Vec::new();
             for s in state.students.values() {
                 let parts: Vec<u32> = SemesterPart::ALL
@@ -83,7 +103,8 @@ async fn stats(State(node): State<Arc<Node>>) -> Json<Value> {
                 if parts.len() == SemesterPart::ALL.len() {
                     let total: u32 = parts.iter().sum();
                     totals.push(total);
-                    let group = letter(total).0.chars().next().unwrap_or('F');
+                    // A- и B+ считаются вместе с A и B.
+                    let group = letter(total).0.trim_end_matches(['+', '-']);
                     *letters.entry(group).or_default() += 1;
                 }
             }
@@ -99,7 +120,7 @@ async fn stats(State(node): State<Arc<Node>>) -> Json<Value> {
                 "avg_per_lesson": (count > 0).then(|| f64::from(visits) / f64::from(count)),
                 "completed": totals.len(),
                 "average": average,
-                "letters": letters.iter().map(|(k, v)| json!({ "letter": k.to_string(), "count": v })).collect::<Vec<_>>(),
+                "letters": LETTERS.map(|k| json!({ "letter": k, "count": letters[k] })),
             })
         })
         .collect();
@@ -115,13 +136,15 @@ async fn stats(State(node): State<Arc<Node>>) -> Json<Value> {
         "students": state.students.len(),
         "lessons": state.lessons.len(),
         "blocks": blocks.len(),
-        "coins": {
+        "money": {
             "issued": issued,
             "spent": spent,
-            "balance": state.students.values().map(|s| s.balance).sum::<u64>(),
+            "balance": state.students.keys().map(|k| state.balance(k)).sum::<u64>(),
             "shop": state.orders.iter().map(|o| o.price).sum::<u64>(),
             "parking": state.parkings.iter().map(|p| p.price).sum::<u64>(),
         },
+        "supply": super::finance::summary(&node, &state),
+        "cases": case_stats(&state),
         "daily": daily,
         "subjects": subjects,
         "sold": sold,

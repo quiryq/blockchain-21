@@ -1,8 +1,8 @@
 [package]
 name = "unicoin"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "UniCoin: демо-блокчейн для университета на Proof of Authority"
+description = "UniCoin: учебная модель цифрового тенге и смарт-контрактов для университета на Proof of Authority"
 
 [[bin]]
 name = "unicoin"
@@ -17,6 +17,8 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rand = "0.8"
+rhai = { version = "=1.27.0", default-features = false, features = ["std", "no_float", "no_time", "no_module", "no_custom_syntax", "serde"] }
+rsa = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

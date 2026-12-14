@@ -1,13 +1,16 @@
-// Панель преподавателя: студенты и профили, пара с QR, оценки, заказы,
-// парковка, обозреватель. Запросы идут на /api/admin/* — браузер сам
-// добавляет пароль (HTTP Basic), который спросил при открытии /admin.
+// Кабинеты сотрудников: вход, вкладки по ролям и учебная часть — студенты
+// и профили, пара с QR, оценки, задания, исправления, заказы, парковка.
+// Входящие, деньги, зарплата, контракты и выборы — в cabinet.js.
 
 import {
-  api, $, esc, short, fmtTime, fmtClock, fmtLeft, toast, setupTabs, renderTranscript, sha256File, onTimeBadge,
+  api, $, esc, short, fmtTime, fmtClock, fmtLeft, tenge, toast, setupTabs, renderTranscript, sha256File, onTimeBadge,
+  getPosition, setCabinet,
 } from '/static/common.js';
 import { mountExplorer } from '/static/explorer.js';
 import { renderStats } from '/static/stats.js';
+import { cabinetTabs } from '/static/cabinet.js';
 
+let me = null;
 let info = null;
 let students = [];
 let currentLesson = null;
@@ -22,6 +25,8 @@ function every(name, fn, ms) {
   timers[name] = setInterval(fn, ms);
 }
 
+/// Выполняет запрос и показывает итог. После перезапуска узла сессия
+/// кончается: тогда возвращаемся к форме входа.
 async function action(promise, okMessage) {
   try {
     const r = await promise;
@@ -29,6 +34,7 @@ async function action(promise, okMessage) {
     return r;
   } catch (e) {
     toast(e.message, true);
+    if (e.status === 401) setTimeout(() => location.reload(), 1500);
     return null;
   }
 }
@@ -52,7 +58,7 @@ async function renderStudents() {
     ? `<tr><th>Имя</th><th>Студенческий</th><th>Ключ</th><th>Статус</th><th>Баланс</th><th></th></tr>
        ${students.map((s) => `<tr>
          <td>${esc(s.name || '—')}</td><td>${esc(s.student_id || '')}</td>
-         <td class="mono">${short(s.key)}</td><td>${statusText[s.status] || ''}</td><td>${s.balance}</td>
+         <td class="mono">${short(s.key)}</td><td>${statusText[s.status] || ''}</td><td>${tenge(s.balance)}</td>
          <td>${s.status === 'requested' && s.migrate_from ? `<button class="small" data-migrate="${s.key}" data-old="${s.migrate_from.key}" title="Номер студенческого совпадает с уже зарегистрированным студентом">Перенести с прошлого телефона (${esc(s.migrate_from.name)})</button> ` : ''}
              ${s.status === 'requested' ? `<button class="small${s.migrate_from ? ' secondary' : ''}" data-approve="${s.key}">${s.migrate_from ? 'Новый студент' : 'Подтвердить'}</button>` : ''}
              ${s.status !== 'requested' && s.name ? `<button class="small secondary" data-profile="${s.key}">Профиль и транскрипт</button>` : ''}</td>
@@ -115,7 +121,7 @@ $('#students').addEventListener('click', async (e) => {
   if (e.target.dataset?.profile) return openProfile(e.target.dataset.profile);
   if (e.target.dataset?.migrate) {
     const { migrate, old } = e.target.dataset;
-    if (!confirm('Перенести баланс, оценки и бейджи на новый телефон? Старый телефон после этого работать не будет.')) return;
+    if (!confirm('Перенести счёт, оценки и бейджи на новый телефон? Старый телефон после этого работать не будет.')) return;
     e.target.disabled = true;
     await action(api(`/api/admin/students/${migrate}/migrate`, { method: 'POST', body: { old } }), 'Перенос отправлен в сеть');
     return renderStudents();
@@ -129,10 +135,10 @@ $('#students').addEventListener('click', async (e) => {
 
 async function renderRegisterLink() {
   const r = await api('/api/admin/register-link');
-  $('#reg-qr').innerHTML = r.qr_svg;
-  $('#reg-url').textContent = r.url;
+  document.querySelectorAll('[data-register-qr]').forEach((el) => { el.innerHTML = r.qr_svg; });
+  document.querySelectorAll('[data-register-url]').forEach((el) => { el.textContent = r.url; });
   if (r.url.startsWith('http://') && !/\/\/(localhost|127\.0\.0\.1)/.test(r.url)) {
-    $('#reg-url').insertAdjacentHTML('afterend', '<div class="notice warn small">Адрес не HTTPS: на телефоне браузер не даст создать ключ. Запустите туннель и откройте панель через его адрес или задайте public_url.</div>');
+    document.querySelectorAll('[data-register-url]').forEach((el) => el.insertAdjacentHTML('afterend', '<div class="notice warn small">Адрес не HTTPS: на телефоне браузер не даст создать ключ. Запустите узел с туннелем (demo\\unicoin.ps1) или задайте public_url.</div>'));
   }
 }
 
@@ -149,26 +155,15 @@ $('#open-lessons').addEventListener('click', (e) => {
   if (e.target.dataset?.open) openLesson(e.target.dataset.open);
 });
 
-/// Координаты этого компьютера — центр зоны пары.
-function currentPosition() {
-  return new Promise((resolve, reject) => {
-    if (!navigator.geolocation) return reject(new Error('Браузер не умеет определять геопозицию'));
-    navigator.geolocation.getCurrentPosition(
-      (p) => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy }),
-      () => reject(new Error('Не удалось получить геопозицию ноутбука: разрешите доступ к ней в браузере')),
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 },
-    );
-  });
-}
-
 $('#lesson-start-btn').addEventListener('click', async () => {
   const radius = Number($('#lesson-geo').value);
   let geofence = null;
   if (radius) {
     try {
-      geofence = { center: await currentPosition(), radius };
+      // Центр зоны — координаты этого ноутбука.
+      geofence = { center: await getPosition(), radius };
     } catch (e) {
-      return toast(e.message, true);
+      return toast(`Геопозиция ноутбука: ${e.message}`, true);
     }
   }
   const r = await action(api('/api/admin/lessons', { method: 'POST', body: { subject: $('#lesson-subject').value, geofence } }));
@@ -256,7 +251,7 @@ $('#lesson-close').addEventListener('click', async () => {
   const r = await action(api(`/api/admin/lessons/${id}/close`, { method: 'POST' }));
   btn.disabled = false;
   if (!r) return openLesson(id);
-  toast(r.count ? `Пара закрыта, отметок: ${r.count}. Каждому +2 монеты, когда транзакция попадёт в блок` : 'Пара закрыта без отметок');
+  toast(r.count ? `Пара закрыта, отметок: ${r.count}. Каждому ${tenge(2 * info.tenge_per_point)}, когда транзакция попадёт в блок` : 'Пара закрыта без отметок');
   if (document.fullscreenElement) document.exitFullscreen();
   closeLessonView();
 });
@@ -267,21 +262,30 @@ $('#fullscreen').addEventListener('click', () => $('#qr-box').requestFullscreen?
 
 /// Буквенная оценка по шкале РК (та же, что в src/transcript.rs).
 function letterOf(points) {
-  const scale = [[95, 'A'], [90, 'A−'], [85, 'B+'], [80, 'B'], [75, 'B−'], [70, 'C+'], [65, 'C'], [60, 'C−'], [55, 'D+'], [50, 'D']];
+  const scale = [[95, 'A'], [90, 'A−'], [85, 'B+'], [80, 'B'], [75, 'B−'], [70, 'C+'], [65, 'C'], [60, 'C−'], [55, 'D+'], [50, 'D'], [25, 'FX']];
   return (scale.find(([min]) => points >= min) || [0, 'F'])[1];
+}
+
+let shownGrades = '';
+/// Фоновое обновление не трогает таблицу, пока в ней набирают баллы.
+async function pollGrades() {
+  const typing = [...document.querySelectorAll('#grades input')].some((i) => i.value || i === document.activeElement);
+  if (!typing) await renderGrades();
 }
 
 async function renderGrades() {
   await loadStudents();
   const subject = $('#grades-subject').value;
   const data = await api('/api/admin/grades');
+  const teacher = me.roles.includes('teacher');
   const rows = registered().map((s) => {
     const g = data.students.find((x) => x.key === s.key)?.grades || [];
     const cells = info.parts.map((p) => {
       const cur = g.find((x) => x.subject === subject && x.part === p.id);
       const value = cur
-        ? `<b>${cur.points}</b>${cur.pending ? ' <span class="badge warn">ждёт блока</span>' : ` <button class="small secondary" data-fix="${s.key}|${p.id}|${cur.points}" title="Исправление с одобрением деканата">Исправить</button>`}`
+        ? `<b>${cur.points}</b>${cur.pending ? ' <span class="badge warn">ждёт блока</span>' : teacher ? ` <button class="small secondary" data-fix="${s.key}|${p.id}|${cur.points}" title="Нужна вторая подпись офиса регистратора">Исправить</button>` : ''}`
         : '<span class="muted">—</span>';
+      if (!teacher) return `<td>${value}</td>`;
       return `<td><div class="row">${value}<span class="spacer"></span>
         <input class="points" type="number" min="0" step="1" placeholder="0–${p.max}" data-student="${s.key}" data-part="${p.id}">
         <button class="small secondary" data-grade="${s.key}|${p.id}">Поставить</button></div></td>`;
@@ -292,9 +296,12 @@ async function renderGrades() {
     const totalCell = mine.length ? `<b>${total}</b>${done ? ` · ${letterOf(total)}` : ''}` : '<span class="muted">—</span>';
     return `<tr><td>${esc(s.name || short(s.key))}</td>${cells}<td>${totalCell}</td></tr>`;
   });
-  $('#grades').innerHTML = rows.length
+  const html = rows.length
     ? `<tr><th>Студент</th>${info.parts.map((p) => `<th>${esc(p.label)} (0–${p.max})</th>`).join('')}<th>Итого</th></tr>${rows.join('')}`
     : '<tr><td class="muted">Зарегистрированных студентов пока нет.</td></tr>';
+  if (html === shownGrades) return;
+  shownGrades = html;
+  $('#grades').innerHTML = html;
 }
 
 $('#grades').addEventListener('click', async (e) => {
@@ -310,7 +317,7 @@ $('#grades').addEventListener('click', async (e) => {
         method: 'POST',
         body: { student, subject: $('#grades-subject').value, part, new_points: Number(value), reason },
       }),
-      'Заявка подписана преподавателем и ждёт деканата (вкладка «Деканат»)',
+      'Исправление подписано и ждёт офис регистратора',
     );
     if (r) renderGrades();
     return;
@@ -341,7 +348,7 @@ async function renderOrders() {
     ? `<tr><th>Код</th><th>Студент</th><th>Товар</th><th>Цена</th><th>Время</th><th>Статус</th><th></th></tr>
        ${orders.map((o) => `<tr>
          <td class="mono"><b>${esc(o.code)}</b></td><td>${esc(o.name || short(o.student))}</td>
-         <td>${esc(o.item_name)}</td><td>${o.price}</td><td class="small">${fmtTime(o.time)}</td><td>${status[o.status]}</td>
+         <td>${esc(o.item_name)}</td><td>${tenge(o.price)}</td><td class="small">${fmtTime(o.time)}</td><td>${status[o.status]}</td>
          <td>${o.status === 'paid' ? `<button class="small" data-issue="${o.id}">Выдано</button>` : ''}</td>
        </tr>`).join('')}`
     : '<tr><td class="muted">Заказов пока нет.</td></tr>';
@@ -366,10 +373,10 @@ const parkingStatus = {
 async function renderParking() {
   const r = await api('/api/admin/parking');
   $('#parking').innerHTML = r.sessions.length
-    ? `<tr><th>Госномер</th><th>Студент</th><th>Часы</th><th>Монет</th><th>Время</th><th>Статус</th></tr>
+    ? `<tr><th>Госномер</th><th>Кто оплатил</th><th>Часы</th><th>Оплачено</th><th>Время</th><th>Статус</th></tr>
        ${r.sessions.map((p) => `<tr>
          <td class="mono"><b>${esc(p.plate || '— (другой узел)')}</b></td><td>${esc(p.name || short(p.student))}</td>
-         <td>${p.hours}</td><td>${p.price}</td>
+         <td>${p.hours}</td><td>${tenge(p.price)}</td>
          <td class="small">${fmtClock(p.start)}–${fmtClock(p.end)}${p.status === 'active' ? ` · ещё ${fmtLeft(p.end, r.now)}` : ''}</td>
          <td>${parkingStatus[p.status] || ''}</td>
        </tr>`).join('')}`
@@ -384,7 +391,7 @@ $('#plate-form').addEventListener('submit', async (e) => {
     const live = r.sessions.filter((p) => p.status !== 'expired');
     const until = Math.max(0, ...live.map((p) => p.end));
     box.innerHTML = live.length
-      ? `<div class="notice ok"><b>${esc(r.plate)}</b>: парковка оплачена до ${fmtClock(until)} (ещё ${fmtLeft(until, r.now)}), студент ${esc(live[0].name || short(live[0].student))}.</div>`
+      ? `<div class="notice ok"><b>${esc(r.plate)}</b>: парковка оплачена до ${fmtClock(until)} (ещё ${fmtLeft(until, r.now)}), на имя ${esc(live[0].name || short(live[0].student))}.</div>`
       : `<div class="notice err"><b>${esc(r.plate)}</b>: оплаченной парковки сейчас нет.</div>`;
   } catch (ex) {
     box.innerHTML = `<div class="notice err">${esc(ex.message)}</div>`;
@@ -450,21 +457,16 @@ $('#check-file').addEventListener('change', async (e) => {
   e.target.value = '';
 });
 
-// ---------- деканат: исправления оценок ----------
+// ---------- исправления оценок ----------
 
-async function renderDean() {
+async function renderCorrections() {
   const r = await api('/api/admin/corrections');
-  $('#dean-note').textContent = r.dean
-    ? `Преподаватель предложил и подписал исправление; одобрение — вторая подпись, от имени «${r.dean}». В демо оба ключа лежат на этом ноутбуке, в реальности деканат подписывает со своего компьютера.`
-    : r.deans_in_genesis
-      ? 'На этом узле нет ключа деканата (dean_key в node.toml): заявки видно, но одобрить их отсюда нельзя.'
-      : 'В genesis.json этой сети нет учебной части деканата, поэтому исправления недоступны. Чтобы они появились, создайте сеть заново (скрипт без -Keep).';
   $('#correction-requests').innerHTML = r.requests.length
     ? `<tr><th>Студент</th><th>Оценка</th><th>Было → стало</th><th>Причина</th><th>Предложил</th><th></th></tr>
        ${r.requests.map((x) => `<tr><td>${esc(x.name)}</td><td>${esc(x.subject)} · ${esc(x.part)}</td>
          <td><b>${x.old_points} → ${x.new_points}</b></td><td>${esc(x.reason)}</td><td class="small">${esc(x.teacher)}<br>${fmtTime(x.created_at)}</td>
-         <td><button class="small" data-approve-fix="${x.id}" ${r.dean ? '' : 'disabled'}>Одобрить</button>
-             <button class="small secondary" data-reject-fix="${x.id}">Отклонить</button></td></tr>`).join('')}`
+         <td>${r.can_approve ? `<button class="small" data-approve-fix="${x.id}">Подписать</button>
+             <button class="small secondary" data-reject-fix="${x.id}">Отклонить</button>` : '<span class="small muted">ждёт офис регистратора</span>'}</td></tr>`).join('')}`
     : '<tr><td class="muted">Заявок нет. Преподаватель создаёт их кнопкой «Исправить» на вкладке «Оценки».</td></tr>';
   $('#correction-history').innerHTML = r.history.length
     ? `<tr><th>Студент</th><th>Оценка</th><th>Было → стало</th><th>Причина</th><th>Подписи</th><th>Блок</th></tr>
@@ -480,26 +482,45 @@ $('#correction-requests').addEventListener('click', async (e) => {
   const reject = e.target.dataset?.rejectFix;
   if (approve) await action(api(`/api/admin/corrections/${approve}/approve`, { method: 'POST' }), 'Одобрено: исправление с двумя подписями отправлено в сеть');
   if (reject) await action(api(`/api/admin/corrections/${reject}/reject`, { method: 'POST' }), 'Заявка отклонена');
-  if (approve || reject) renderDean();
+  if (approve || reject) renderCorrections();
 });
 
-// ---------- старт ----------
+// ---------- вход и вкладки ----------
+
+const ROLE_TABS = {
+  teacher: ['inbox', 'lesson', 'grades', 'assignments', 'students', 'corrections', 'stats'],
+  dean: ['inbox', 'students', 'grades', 'corrections', 'stats'],
+  rector: ['inbox', 'memos', 'contracts', 'money', 'stats'],
+  accountant: ['payroll', 'employees', 'inbox'],
+  issuer: ['money'],
+  merchant: ['orders', 'parking', 'money'],
+  dorm: ['inbox'],
+  library: ['inbox'],
+  military: ['inbox'],
+  election: ['elections'],
+};
+
+const RENDER = {
+  grades: [pollGrades, 3000],
+  students: [renderStudents, 3000],
+  orders: [renderOrders, 3000],
+  parking: [renderParking, 5000],
+  assignments: [renderAssignments, 4000],
+  corrections: [renderCorrections, 4000],
+  stats: [() => renderStats($('#stats')), 10000],
+};
 
 let explorerMounted = false;
 function onTab(name) {
-  ['students', 'orders', 'grades', 'parking', 'assignments', 'dean', 'stats'].forEach((t) => clearInterval(timers[t]));
-  if (name === 'students') every('students', renderStudents, 3000);
-  if (name === 'orders') every('orders', renderOrders, 3000);
-  if (name === 'parking') every('parking', renderParking, 5000);
-  if (name === 'assignments') every('assignments', renderAssignments, 4000);
-  if (name === 'dean') every('dean', renderDean, 4000);
-  if (name === 'stats') every('stats', () => renderStats($('#stats')), 10000);
-  if (name === 'grades') renderGrades();
+  Object.keys(RENDER).forEach((t) => clearInterval(timers[t]));
+  if (RENDER[name]) every(name, () => RENDER[name][0]().catch((e) => toast(e.message, true)), RENDER[name][1]);
   if (name === 'lesson' && !currentLesson) renderLessonStart();
   if (name === 'explorer' && !explorerMounted) {
     explorerMounted = true;
+    const seesNames = me.roles.includes('teacher') || me.roles.includes('dean');
     mountExplorer($('#explorer'), {
       names: async () => {
+        if (!seesNames) return {};
         await loadStudents();
         return Object.fromEntries(students.filter((s) => s.name).map((s) => [s.key, s.name]));
       },
@@ -507,21 +528,104 @@ function onTab(name) {
   }
 }
 
-(async () => {
-  info = await api('/api/info');
-  $('#node-name').textContent = `узел «${info.node}»`;
+function setupSubjects() {
+  const teacher = me.roles.includes('teacher');
   // Пары — только по своим предметам. В оценках чужие предметы тоже видны:
   // так можно показать, что сеть отклоняет оценку не своего преподавателя.
-  const mineIds = new Set(info.my_subjects || info.subjects.map((s) => s.id));
   const option = (s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`;
-  const mine = info.subjects.filter((s) => mineIds.has(s.id));
-  const others = info.subjects.filter((s) => !mineIds.has(s.id));
+  const mine = info.subjects.filter((s) => me.subjects.includes(s.id));
+  const others = info.subjects.filter((s) => !me.subjects.includes(s.id));
   $('#lesson-subject').innerHTML = mine.map(option).join('');
   $('#assignment-subject').innerHTML = mine.map(option).join('');
-  $('#grades-subject').innerHTML = mine.map(option).join('')
-    + (others.length ? `<optgroup label="Чужие предметы (сеть отклонит)">${others.map(option).join('')}</optgroup>` : '');
+  $('#assignment-form').closest('.card').classList.toggle('hidden', !teacher);
+  $('#grades-subject').innerHTML = teacher
+    ? mine.map(option).join('') + (others.length ? `<optgroup label="Чужие предметы (сеть отклонит)">${others.map(option).join('')}</optgroup>` : '')
+    : info.subjects.map(option).join('');
   $('#my-subjects').textContent = `Ваши предметы: ${mine.map((s) => s.name).join(', ')}.`;
-  await loadStudents();
+  $('#grades-note').textContent = teacher
+    ? `Один балл = ${tenge(info.tenge_per_point)} из фонда университета. Атт 1 и Атт 2 — 0–30, финал — 0–40. Оценку ставят один раз; кнопка «Исправить» отправляет исправление на вторую подпись в офис регистратора.`
+    : 'Оценки ставит преподаватель предмета. Здесь их можно посмотреть и выгрузить.';
+}
+
+async function enter(login) {
+  setCabinet(login);
+  me = await api('/api/admin/me');
+  info = await api('/api/info');
+  location.hash = login;
+  document.title = `${me.title} · UniCoin`;
+  $('#cabinet-title').textContent = me.title;
+  $('#node-name').textContent = [...me.role_names.filter((r) => !me.title.includes(r)), `узел «${info.node}»`, `ключ ${short(me.key)}`].join(' · ');
+  $('#other-cabinet').classList.remove('hidden');
+  $('#login').classList.add('hidden');
+  $('#workspace').classList.remove('hidden');
+  $('#tabs').classList.remove('hidden');
+  document.querySelectorAll('[data-export]').forEach((a) => { a.href = `${a.getAttribute('href').split('?')[0]}?cabinet=${login}`; });
+
+  // Порядок вкладок — как в списке роли, обозреватель последним.
+  const tabs = [...new Set(me.roles.flatMap((r) => ROLE_TABS[r] || []))];
+  if (me.employee && !tabs.includes('money')) tabs.push('money');
+  tabs.push('explorer');
+  const nav = $('#tabs');
+  nav.querySelectorAll('button').forEach((b) => b.classList.toggle('hidden', !tabs.includes(b.dataset.tab)));
+  tabs.forEach((t) => nav.append(nav.querySelector(`[data-tab="${t}"]`)));
+
+  if (me.subjects.length || me.roles.includes('dean')) {
+    setupSubjects();
+    await loadStudents();
+  }
   renderRegisterLink();
-  setupTabs(onTab);
-})();
+  const cabinet = cabinetTabs({ me, action, every, timers });
+  setupTabs((name) => { onTab(name); cabinet(name); }, `cabinet:${login}`);
+}
+
+/// Чем занимается кабинет: подпись под его названием на странице входа.
+const ROLE_ABOUT = {
+  teacher: 'Пары, оценки, задания, ответы на апелляции',
+  dean: 'Регистрация студентов, вторая подпись, заявки',
+  rector: 'Контракты, фонды, приказы, подпись зарплаты',
+  accountant: 'Сотрудники и зарплатные ведомости',
+  issuer: 'Выпускает и погашает цифровые тенге',
+  merchant: 'Заказы, парковка, выручка',
+  dorm: 'Заселение, выселение, залоги',
+  library: 'Обходные листы, долги по книгам',
+  military: 'Справки для военкомата, воинский учёт',
+  election: 'Назначает выборы студенческого президента',
+};
+
+async function showLogin() {
+  const r = await api('/api/cabinets');
+  $('#node-name').textContent = `узел «${r.node}»`;
+  if (r.remote_blocked) {
+    $('#login-blocked').textContent = 'Кабинеты открываются только на компьютере университета. Через туннель узел виден всему интернету, поэтому вход отсюда закрыт.';
+    $('#login-blocked').classList.remove('hidden');
+    return;
+  }
+  const wanted = r.cabinets.find((c) => c.login === location.hash.slice(1));
+  if (wanted?.open) return enter(wanted.login);
+  $('#cabinets').innerHTML = r.cabinets.length
+    ? r.cabinets.map((c) => `<button class="cabinet" data-login="${esc(c.login)}"><b>${esc(c.title)}</b>
+        <span class="small muted">${esc(c.roles.map((x) => ROLE_ABOUT[x] || x).join('. '))}</span>${c.open ? '<span class="badge ok" style="justify-self:start">вход выполнен</span>' : ''}</button>`).join('')
+    : '<p class="muted">На этом узле кабинетов нет: они описаны в node.toml другого узла.</p>';
+  const ask = (c) => {
+    if (c.open) return enter(c.login).catch((e) => toast(e.message, true));
+    $('#login-title').textContent = c.title;
+    $('#login-form').dataset.login = c.login;
+    $('#login-form').classList.remove('hidden');
+    $('#login-password').value = '';
+    $('#login-password').focus();
+  };
+  $('#cabinets').onclick = (e) => {
+    const login = e.target.closest('[data-login]')?.dataset.login;
+    if (login) ask(r.cabinets.find((c) => c.login === login));
+  };
+  if (wanted) ask(wanted);
+}
+
+$('#login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const login = e.target.dataset.login;
+  const r = await action(api('/api/login', { method: 'POST', body: { login, password: $('#login-password').value } }));
+  if (r) enter(login).catch((ex) => toast(ex.message, true));
+});
+
+showLogin().catch((e) => toast(e.message, true));

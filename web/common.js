@@ -1,5 +1,9 @@
 // Общие мелочи для страниц: запросы к API, форматирование, уведомления.
 
+/// Кабинет, от имени которого идут запросы этой вкладки (см. cabinet.rs).
+let cabinet = null;
+export const setCabinet = (login) => { cabinet = login; };
+
 export async function api(path, { method = 'GET', body, headers = {} } = {}) {
   const res = await fetch(path, {
     method,
@@ -7,6 +11,7 @@ export async function api(path, { method = 'GET', body, headers = {} } = {}) {
       // Бесплатный ngrok иначе отвечает на запросы страницей-предупреждением.
       'ngrok-skip-browser-warning': '1',
       ...(body ? { 'content-type': 'application/json' } : {}),
+      ...(cabinet ? { 'x-cabinet': cabinet } : {}),
       ...headers,
     },
     body: body ? JSON.stringify(body) : undefined,
@@ -14,7 +19,11 @@ export async function api(path, { method = 'GET', body, headers = {} } = {}) {
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = null; }
-  if (!res.ok) throw new Error((data && data.error) || text || `ошибка ${res.status}`);
+  if (!res.ok) {
+    const error = new Error((data && data.error) || text || `ошибка ${res.status}`);
+    error.status = res.status;
+    throw error;
+  }
   return data;
 }
 
@@ -31,8 +40,60 @@ export function fmtTime(secs) {
   return new Date(secs * 1000).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
+/// «52 372 ₸» с неразрывными пробелами.
+export const tenge = (n) => `${Number(n || 0).toLocaleString('ru-RU')}\u00a0₸`;
+
 export function signed(n) {
-  return n > 0 ? `<span class="plus">+${n}</span>` : `<span class="minus">−${Math.abs(n)}</span>`;
+  if (n === 0) return '';
+  return n > 0 ? `<span class="plus">+${tenge(n)}</span>` : `<span class="minus">−${tenge(Math.abs(n))}</span>`;
+}
+
+export const fmtDate = (secs) => (secs ? new Date(secs * 1000).toLocaleDateString('ru-RU') : '');
+
+/// Скопировать или поделиться ссылкой (на телефоне — системное меню).
+export async function shareLink(title, url) {
+  try {
+    if (navigator.share) await navigator.share({ title, url });
+    else { await navigator.clipboard.writeText(url); toast('Ссылка скопирована'); }
+  } catch {}
+}
+
+/// Понятное сообщение по коду ошибки геолокации (1 — запрещено,
+/// 2 — место не определилось, 3 — не успели).
+function geoError(e) {
+  const iphone = /iPhone|iPad|iPod/.test(navigator.userAgent);
+  const messages = {
+    1: iphone
+      ? 'Доступ к геопозиции запрещён (код 1). На iPhone проверьте два места: «Настройки → Конфиденциальность и безопасность → Службы геолокации» — включены, а ниже «Сайты Safari» — «При использовании»; и в Safari «аА» в адресной строке → «Настройки веб-сайта» → «Геопозиция» → «Разрешить». Потом обновите страницу.'
+      : 'Доступ к геопозиции запрещён (код 1). Разрешите его в настройках сайта (значок слева от адреса) и обновите страницу.',
+    2: 'Телефон не смог определить место (код 2). Включите Wi-Fi — даже без подключения он помогает найти место — и попробуйте ещё раз.',
+    3: 'Не успели определить геопозицию (код 3). Нажмите ещё раз — лучше ближе к окну.',
+  };
+  return new Error(messages[e?.code] || `Геопозиция недоступна: ${e?.message || 'неизвестная ошибка'}`);
+}
+
+/// Координаты устройства. Сначала быстрый запрос по Wi-Fi и вышкам: в помещении
+/// GPS может искать спутники дольше минуты, и iPhone отвечает таймаутом.
+/// Не вышло — повтор с GPS и долгим ожиданием. Запрет доступа не повторяем.
+export async function getPosition() {
+  if (!navigator.geolocation) throw new Error('Браузер не умеет определять геопозицию');
+  const once = (options) => new Promise((resolve, reject) => {
+    navigator.geolocation.getCurrentPosition(
+      (p) => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy }),
+      reject,
+      options,
+    );
+  });
+  try {
+    return await once({ enableHighAccuracy: false, timeout: 10000, maximumAge: 120000 });
+  } catch (e) {
+    if (e?.code === 1) throw geoError(e);
+    try {
+      return await once({ enableHighAccuracy: true, timeout: 25000, maximumAge: 0 });
+    } catch (e2) {
+      throw geoError(e2);
+    }
+  }
 }
 
 /// SHA-256 файла в hex. Файл читается в браузере и никуда не отправляется.
@@ -94,7 +155,7 @@ export function renderTranscript(t) {
     </div>
     <p style="margin:10px 0 0">${anchorBadge(t.anchor)}</p>
     ${semesters || '<p class="muted">Оценок пока нет.</p>'}
-    <p class="small muted">Шкала РК: A 95–100 (4.0), A− 90–94, B+ 85–89, B 80–84, B− 75–79, C+ 70–74, C 65–69, C− 60–64, D+ 55–59, D 50–54, F 0–49. Текущий семестр — по оценкам из блокчейна; предмет засчитывается, когда стоят Атт 1, Атт 2 и Финал.</p>`;
+    <p class="small muted">Шкала РК: A 95–100 (4.0), A− 90–94, B+ 85–89, B 80–84, B− 75–79, C+ 70–74, C 65–69, C− 60–64, D+ 55–59, D 50–54, FX 25–49 (пересдача), F 0–24. Текущий семестр — по оценкам из блокчейна; предмет засчитывается, когда стоят Атт 1, Атт 2 и Финал.</p>`;
 }
 
 let toastTimer = null;
@@ -111,18 +172,18 @@ export function toast(message, isError = false) {
 }
 
 /// Вкладки: кнопки `nav.tabs button[data-tab]` переключают `section[data-tab]`.
-export function setupTabs(onChange) {
-  const buttons = document.querySelectorAll('nav.tabs button[data-tab]');
+export function setupTabs(onChange, key = location.pathname) {
+  const buttons = [...document.querySelectorAll('nav.tabs button[data-tab]')].filter((b) => !b.classList.contains('hidden'));
   const show = (name) => {
     buttons.forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
     document.querySelectorAll('section[data-tab]').forEach((s) => s.classList.toggle('hidden', s.dataset.tab !== name));
-    try { sessionStorage.setItem('tab:' + location.pathname, name); } catch {}
+    try { sessionStorage.setItem('tab:' + key, name); } catch {}
     onChange?.(name);
   };
-  buttons.forEach((b) => b.addEventListener('click', () => show(b.dataset.tab)));
+  buttons.forEach((b) => { b.onclick = () => show(b.dataset.tab); });
   let initial = buttons[0]?.dataset.tab;
-  try { initial = sessionStorage.getItem('tab:' + location.pathname) || initial; } catch {}
-  if (![...buttons].some((b) => b.dataset.tab === initial)) initial = buttons[0]?.dataset.tab;
+  try { initial = sessionStorage.getItem('tab:' + key) || initial; } catch {}
+  if (!buttons.some((b) => b.dataset.tab === initial)) initial = buttons[0]?.dataset.tab;
   show(initial);
   return show;
 }

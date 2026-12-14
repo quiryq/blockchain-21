@@ -2,7 +2,7 @@
 //!
 //! Текущий семестр берётся из цепочки: баллы за Атт 1 + Атт 2 + Финал.
 //! Прошлые семестры, баллы ЕНТ и группа — персональные данные, поэтому они
-//! хранятся вне цепочки (в `students.json` узла с панелью). В цепочку
+//! хранятся вне цепочки (в `students.json` узла с кабинетами). В цепочку
 //! попадает только их хеш (транзакция `ProfileAnchor`): по нему видно,
 //! что данные не меняли после того, как преподаватель их подтвердил.
 
@@ -111,7 +111,7 @@ pub fn parse_past_csv(text: &str) -> Result<Vec<PastCourse>, String> {
     Ok(courses)
 }
 
-/// Обратное к [`parse_past_csv`]: для редактирования в панели.
+/// Обратное к [`parse_past_csv`]: для редактирования в кабинете.
 pub fn past_to_csv(past: &[PastCourse]) -> String {
     past.iter()
         .map(|c| format!("{};{};{};{}", c.semester, c.subject, c.credits, c.points))
@@ -152,6 +152,8 @@ pub fn letter(points: u32) -> (&'static str, f64) {
         60..=64 => ("C-", 1.67),
         55..=59 => ("D+", 1.33),
         50..=54 => ("D", 1.0),
+        // FX — предмет не сдан, но его можно пересдать; F — изучать заново.
+        25..=49 => ("FX", 0.5),
         _ => ("F", 0.0),
     }
 }
@@ -306,6 +308,16 @@ pub fn build(key: &str, info: Option<&StudentInfo>, state: &State, config: &Chai
     }
 }
 
+impl Transcript {
+    /// Оставляет только семестры, названия которых подходят, и пересчитывает
+    /// GPA. Хеш транскрипта не меняется: он описывает исходные данные.
+    pub fn keep_semesters(&mut self, keep: impl Fn(&str) -> bool) {
+        self.rows.retain(|r| keep(&r.semester));
+        self.semesters.retain(|s| keep(&s.name));
+        (self.credits, self.gpa) = weighted_gpa(self.rows.iter());
+    }
+}
+
 /// Кредиты и GPA с весом по кредитам по завершённым предметам.
 fn weighted_gpa<'a>(rows: impl Iterator<Item = &'a Row>) -> (u32, Option<f64>) {
     let (mut credits, mut weighted) = (0u32, 0.0f64);
@@ -348,7 +360,8 @@ mod tests {
         let cases = [
             (100, "A"), (95, "A"), (94, "A-"), (90, "A-"), (89, "B+"), (85, "B+"), (84, "B"),
             (80, "B"), (79, "B-"), (75, "B-"), (74, "C+"), (70, "C+"), (69, "C"), (65, "C"),
-            (64, "C-"), (60, "C-"), (59, "D+"), (55, "D+"), (54, "D"), (50, "D"), (49, "F"), (0, "F"),
+            (64, "C-"), (60, "C-"), (59, "D+"), (55, "D+"), (54, "D"), (50, "D"), (49, "FX"),
+            (25, "FX"), (24, "F"), (0, "F"),
         ];
         for (points, expected) in cases {
             assert_eq!(letter(points).0, expected, "{points}");

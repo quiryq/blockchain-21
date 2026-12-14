@@ -5,7 +5,11 @@
 //!   (имена в цепочку не пишутся);
 //! - `issued.json` — заказы, отмеченные «Выдано» (вне блокчейна);
 //! - `parking.json` — госномера к оплатам парковки (вне блокчейна);
-//! - `corrections.json` — заявки на исправление оценок, ждущие деканата.
+//! - `corrections.json` — заявки на исправление оценок, ждущие офиса регистратора;
+//! - `private.json` — поля заявок, которые в блокчейн не попадают (там их хеш);
+//! - `elections.json` — ключи избиркома для слепой подписи бюллетеней;
+//! - `secret.json` — случайная строка узла: из неё получаются ссылки
+//!   на документы, которые нельзя подобрать по номеру.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -16,16 +20,35 @@ use anyhow::Context;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::blind::ElectionKey;
 use crate::block::Block;
 use crate::chain::Blockchain;
 use crate::config::ChainConfig;
-use crate::transaction::SemesterPart;
+use crate::transaction::{Args, SemesterPart, args_hash};
 use crate::transcript::Profile;
+
+/// Кто просит регистрацию: студент или сотрудник.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonKind {
+    #[default]
+    Student,
+    Employee,
+}
+
+impl PersonKind {
+    fn is_student(&self) -> bool {
+        *self == PersonKind::Student
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudentInfo {
     pub name: String,
+    /// Номер студенческого, у сотрудника — должность.
     pub student_id: String,
+    #[serde(default, skip_serializing_if = "PersonKind::is_student")]
+    pub kind: PersonKind,
     pub requested_at: u64,
     /// Группа, ЕНТ и прошлые семестры. В цепочке — только их хеш.
     #[serde(default, skip_serializing_if = "Profile::is_empty")]
@@ -46,8 +69,8 @@ pub struct ParkingTicket {
 /// id транзакции оплаты → талон.
 pub type ParkingTickets = BTreeMap<String, ParkingTicket>;
 
-/// Заявка на исправление оценки: преподаватель уже подписал, деканат ещё нет.
-/// Живёт вне цепочки, пока деканат её не одобрит или не отклонит.
+/// Заявка на исправление оценки: преподаватель уже подписал, офис регистратора ещё нет.
+/// Живёт вне цепочки, пока он её не одобрит или не отклонит.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CorrectionRequest {
     pub id: String,
@@ -62,6 +85,26 @@ pub struct CorrectionRequest {
     pub teacher_signature: String,
     pub created_at: u64,
 }
+
+/// Поля заявки, которые остались на узле. `salt` не даёт подобрать
+/// содержимое по хешу из блокчейна.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateFields {
+    pub salt: String,
+    pub fields: Args,
+}
+
+impl PrivateFields {
+    /// Хеш, который заявка записывает в блокчейн (`private_hash`).
+    pub fn hash(&self) -> String {
+        let mut all = self.fields.clone();
+        all.insert("salt".into(), self.salt.clone());
+        args_hash(&all)
+    }
+}
+
+/// Номер дела → поля вне блокчейна.
+pub type PrivateCases = BTreeMap<String, PrivateFields>;
 
 #[derive(Debug, Clone)]
 pub struct Storage {
@@ -107,6 +150,33 @@ impl Storage {
 
     pub fn save_corrections(&self, requests: &[CorrectionRequest]) -> anyhow::Result<()> {
         write_json(&self.corrections_path(), requests)
+    }
+
+    pub fn load_private(&self) -> anyhow::Result<PrivateCases> {
+        Ok(read_json(&self.dir.join("private.json"))?.unwrap_or_default())
+    }
+
+    pub fn save_private(&self, cases: &PrivateCases) -> anyhow::Result<()> {
+        write_json(&self.dir.join("private.json"), cases)
+    }
+
+    pub fn load_elections(&self) -> anyhow::Result<Vec<ElectionKey>> {
+        Ok(read_json(&self.dir.join("elections.json"))?.unwrap_or_default())
+    }
+
+    pub fn save_elections(&self, keys: &[ElectionKey]) -> anyhow::Result<()> {
+        write_json(&self.dir.join("elections.json"), keys)
+    }
+
+    /// Секрет узла: создаётся при первом запуске.
+    pub fn load_secret(&self) -> anyhow::Result<String> {
+        let path = self.dir.join("secret.json");
+        if let Some(secret) = read_json(&path)? {
+            return Ok(secret);
+        }
+        let secret = hex::encode(rand::random::<[u8; 32]>());
+        write_json(&path, &secret)?;
+        Ok(secret)
     }
 
     /// Читает блоки без проверки. `None`, если файла ещё нет.

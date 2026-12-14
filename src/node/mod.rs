@@ -13,12 +13,17 @@
 mod academic;
 mod admin;
 mod api;
+mod cabinet;
+mod cases;
+mod documents;
+mod elections;
+mod finance;
 mod parking;
 mod records;
 mod stats;
 mod web;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -32,15 +37,19 @@ use axum::routing::{get, post};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
+use crate::blind::ElectionKey;
 use crate::block::Block;
 use crate::chain::Blockchain;
 use crate::config::{ChainConfig, NodeConfig};
 use crate::keys::KeyPair;
 use crate::lesson::Lessons;
-use crate::storage::{CorrectionRequest, ParkingTickets, Storage, Students};
+use crate::storage::{CorrectionRequest, ParkingTickets, PrivateCases, Storage, Students};
 use crate::time::{unix_now, unix_now_ms};
-use crate::transaction::Transaction;
+use crate::state::State as ChainState;
+use crate::transaction::{Transaction, TxPayload};
 use crate::validation::{TxError, validate_tx};
+
+use cabinet::Cabinet;
 
 /// Как часто узел сверяет цепочку с соседями, даже если всё спокойно.
 const SYNC_INTERVAL: Duration = Duration::from_secs(30);
@@ -59,12 +68,17 @@ pub struct Node {
     parking: Mutex<ParkingTickets>,
     storage: Storage,
     validator: Option<KeyPair>,
-    teacher: Option<KeyPair>,
-    dean: Option<KeyPair>,
+    cabinets: Vec<Arc<Cabinet>>,
+    remote_cabinets: bool,
+    /// Сессия браузера → кабинеты, в которые в ней вошли. После перезапуска
+    /// узла вход нужен заново.
+    sessions: Mutex<HashMap<String, BTreeSet<String>>>,
     corrections: Mutex<Vec<CorrectionRequest>>,
+    private: Mutex<PrivateCases>,
+    elections: Mutex<Vec<ElectionKey>>,
+    secret: String,
     peers: Vec<Peer>,
     client: reqwest::Client,
-    admin_password: Option<String>,
     public_url: Option<String>,
 }
 
@@ -94,22 +108,17 @@ enum Received {
 pub async fn run(config: NodeConfig) -> anyhow::Result<()> {
     let chain_config = Arc::new(ChainConfig::load(&config.genesis, &config.shop)?);
     let validator = config.validator_key.as_deref().map(KeyPair::load).transpose()?;
-    let teacher = config.teacher_key.as_deref().map(KeyPair::load).transpose()?;
-    let dean = config.dean_key.as_deref().map(KeyPair::load).transpose()?;
-    if let Some(d) = &dean
-        && !chain_config.is_dean(&d.public_key())
-    {
-        bail!("ключа деканата «{}» нет в genesis.json", d.name());
+    let mut cabinets: Vec<Arc<Cabinet>> = Vec::new();
+    for c in &config.cabinets {
+        if cabinets.iter().any(|x| x.login == c.login) {
+            bail!("кабинет «{}» описан в node.toml дважды", c.login);
+        }
+        cabinets.push(Arc::new(Cabinet::load(c, &chain_config)?));
     }
     if let Some(v) = &validator
         && chain_config.validator(&v.public_key()).is_none()
     {
         bail!("ключа валидатора «{}» нет в genesis.json", v.name());
-    }
-    if let Some(t) = &teacher
-        && !chain_config.is_teacher(&t.public_key())
-    {
-        bail!("ключа преподавателя «{}» нет в genesis.json", t.name());
     }
     let name = match &validator {
         Some(v) => v.name().to_owned(),
@@ -162,13 +171,16 @@ pub async fn run(config: NodeConfig) -> anyhow::Result<()> {
         issued: Mutex::new(storage.load_issued()?),
         parking: Mutex::new(storage.load_parking()?),
         corrections: Mutex::new(storage.load_corrections()?),
+        private: Mutex::new(storage.load_private()?),
+        elections: Mutex::new(storage.load_elections()?),
+        secret: storage.load_secret()?,
         storage,
         validator,
-        teacher,
-        dean,
+        cabinets,
+        remote_cabinets: config.remote_cabinets,
+        sessions: Mutex::new(HashMap::new()),
         peers,
         client,
-        admin_password: config.admin_password,
         public_url: config.public_url,
     });
     for (url, rx) in workers {
@@ -189,8 +201,11 @@ pub async fn run(config: NodeConfig) -> anyhow::Result<()> {
             node.peers.iter().map(|p| p.url.as_str()).collect::<Vec<_>>().join(", ")
         }
     ));
-    if node.teacher.is_some() {
-        node.log(format!("панель преподавателя: http://127.0.0.1:{}/admin", config.port));
+    if !node.cabinets.is_empty() {
+        node.log(format!("кабинеты: http://127.0.0.1:{}/admin", config.port));
+    }
+    if node.cabinet_with("election").is_some() {
+        tokio::spawn(elections::ballot_loop(node.clone()));
     }
 
     // Сначала догоняем соседей, потом начинаем выпускать блоки:
@@ -212,13 +227,20 @@ pub async fn run(config: NodeConfig) -> anyhow::Result<()> {
         .merge(records::admin_routes())
         .merge(academic::admin_routes())
         .merge(stats::admin_routes())
-        .route_layer(middleware::from_fn_with_state(node.clone(), admin::auth));
+        .merge(cabinet::admin_routes())
+        .merge(cases::admin_routes())
+        .merge(finance::admin_routes())
+        .route_layer(middleware::from_fn_with_state(node.clone(), cabinet::auth));
     let app = Router::new()
         .merge(web::routes())
         .merge(api::routes())
         .merge(parking::routes())
         .merge(records::routes())
         .merge(academic::routes())
+        .merge(cabinet::routes())
+        .merge(cases::routes())
+        .merge(documents::routes())
+        .merge(finance::routes())
         .merge(admin)
         .route("/p2p/tx", post(p2p_tx))
         .route("/p2p/block", post(p2p_block))
@@ -298,10 +320,27 @@ impl Node {
         self.corrections.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn private(&self) -> MutexGuard<'_, PrivateCases> {
+        self.private.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn elections(&self) -> MutexGuard<'_, Vec<ElectionKey>> {
+        self.elections.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sessions(&self) -> MutexGuard<'_, HashMap<String, BTreeSet<String>>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Состояние с учётом очереди: что увидит следующий блок.
-    fn pending_state(&self) -> crate::state::State {
+    fn pending_state(&self) -> ChainState {
+        self.states().1
+    }
+
+    /// Состояние подтверждённой цепочки и оно же с учётом очереди.
+    fn states(&self) -> (ChainState, ChainState) {
         let inner = self.lock();
-        inner.chain.pending_state(&inner.mempool)
+        (inner.chain.state().clone(), inner.chain.pending_state(&inner.mempool))
     }
 
     fn validator_name(&self, key: &str) -> String {
@@ -416,6 +455,21 @@ impl Node {
         }
     }
 
+    /// Блокчейн сам не просыпается: когда в каком-то деле наступил срок,
+    /// валидатор сообщает об этом сети транзакцией `RunDeadline`.
+    fn submit_due_deadlines(&self, key: &KeyPair, now: u64) {
+        if self.lock().chain.state().due_cases(now).is_empty() {
+            return;
+        }
+        for (case, deadline) in self.pending_state().due_cases(now) {
+            let tx = Transaction::signed(TxPayload::RunDeadline { case: case.clone(), deadline }, key);
+            match self.submit_tx(tx) {
+                Ok(_) => self.log(format!("наступил срок в деле {case}")),
+                Err(e) => self.log(format!("срок в деле {case} не сработал: {e}")),
+            }
+        }
+    }
+
     /// В свой слот собирает блок из очереди и добавляет его в цепочку.
     fn produce_block(&self, key: &KeyPair, slot: u64, now: u64) -> Option<Block> {
         let mut inner = self.lock();
@@ -457,6 +511,7 @@ async fn slot_loop(node: Arc<Node>) {
         if slot_end_ms.saturating_sub(now_ms) < MIN_SLOT_TIME_LEFT_MS {
             continue;
         }
+        node.submit_due_deadlines(key, now);
         if let Some(block) = node.produce_block(key, slot, now) {
             node.log(format!(
                 "выпущен блок #{} (слот {slot}), транзакций: {}",

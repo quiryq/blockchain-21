@@ -2,11 +2,14 @@
 //! студенты с ключами и помощники для сборки блоков в нужный слот.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use unicoin::block::Block;
 use unicoin::chain::Blockchain;
-use unicoin::config::{ChainConfig, Genesis, Member, Shop, Subject, Teacher};
+use unicoin::config::{
+    ChainConfig, Genesis, Member, ParkingTariff, ROLES, RoleHolder, Shop, ShopItem, Subject, Teacher,
+};
 use unicoin::keys::KeyPair;
 use unicoin::transaction::{
     AttendanceEntry, Mark, SemesterPart, Transaction, TxPayload, checkin_message, parking_message,
@@ -18,6 +21,25 @@ pub const SLOT: u64 = 5;
 /// «Сейчас» в тестах: далеко после старта, все нужные слоты уже наступили.
 pub const NOW: u64 = START + 100_000;
 
+/// Стартовый фонд университета в тестах.
+pub const FUND: u64 = 1_000_000;
+
+/// Каталог с небольшими ценами: с ними удобно считать в тестах.
+pub fn catalog() -> Shop {
+    let item = |id: &str, name: &str, price, stock| ShopItem { id: id.into(), name: name.into(), price, stock };
+    Shop {
+        items: vec![
+            item("tea", "Чай", 15, None),
+            item("coffee", "Кофе", 20, None),
+            item("stickers", "Стикерпак", 30, Some(20)),
+            item("mug", "Кружка с логотипом", 100, Some(10)),
+            item("tshirt", "Футболка", 150, Some(5)),
+            item("hoodie", "Худи", 300, Some(3)),
+        ],
+        parking: Some(ParkingTariff { price_per_hour: 10, hours: vec![1, 2, 4] }),
+    }
+}
+
 pub struct Net {
     pub validators: Vec<KeyPair>,
     /// Ведёт все предметы (список предметов в genesis пуст).
@@ -26,6 +48,8 @@ pub struct Net {
     pub prog_teacher: KeyPair,
     /// Учебная часть деканата.
     pub dean: KeyPair,
+    /// Остальные роли: «Нацбанк», ректорат, бухгалтерия и другие.
+    pub roles: BTreeMap<&'static str, KeyPair>,
     pub config: Arc<ChainConfig>,
 }
 
@@ -38,10 +62,19 @@ pub fn member(k: &KeyPair) -> Member {
 
 impl Net {
     pub fn new() -> Self {
-        Self::with_shop(Shop::default_catalog())
+        Self::with_shop(catalog())
     }
 
     pub fn with_shop(shop: Shop) -> Self {
+        Self::build(shop, FUND)
+    }
+
+    /// Сеть, где фонд университета пуст: всё выпускает эмитент.
+    pub fn without_money() -> Self {
+        Self::build(catalog(), 0)
+    }
+
+    fn build(shop: Shop, initial_issue: u64) -> Self {
         let validators = vec![
             KeyPair::generate("Деканат"),
             KeyPair::generate("Кафедра"),
@@ -50,6 +83,8 @@ impl Net {
         let teacher = KeyPair::generate("Преподаватель");
         let prog_teacher = KeyPair::generate("Преподаватель программирования");
         let dean = KeyPair::generate("Учебная часть");
+        let roles: BTreeMap<&'static str, KeyPair> =
+            ROLES.iter().map(|(id, name)| (*id, KeyPair::generate(name))).collect();
         let genesis = Genesis {
             network_start: START,
             slot_seconds: SLOT,
@@ -68,9 +103,20 @@ impl Net {
                 Subject { id: "prog".into(), name: "Программирование".into(), credits: 3 },
             ],
             semester_start: "2026-09-01".into(),
+            // Балл = 1 ₸ и запас в фонде: старые правила проверяются теми же числами.
+            tenge_per_point: 1,
+            roles: roles
+                .iter()
+                .map(|(role, k)| RoleHolder {
+                    role: (*role).into(),
+                    name: k.name().into(),
+                    public_key: k.public_key(),
+                })
+                .collect(),
+            initial_issue,
         };
         let config = Arc::new(ChainConfig::new(genesis, shop).unwrap());
-        Net { validators, teacher, prog_teacher, dean, config }
+        Net { validators, teacher, prog_teacher, dean, roles, config }
     }
 
     pub fn chain(&self) -> Blockchain {

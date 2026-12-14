@@ -1,29 +1,26 @@
-//! API панели преподавателя. Закрыто паролем из `node.toml` (HTTP Basic:
-//! имя любое, пароль — `admin_password`). Транзакции подписываются ключом
-//! преподавателя, который лежит на этом узле.
+//! API кабинетов для учёбы: студенты и заявки, пары, оценки, заказы.
+//! Вход и ключи — в модуле `cabinet`, каждое действие подписывает ключ
+//! открытого кабинета.
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Json, Path, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Extension, Json, Path, State};
+use axum::http::HeaderMap;
 use axum::routing::{get, post};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Node;
-use super::api::{ApiError, ApiResult, bad_request, base_url, order_views, qr_svg, registration_status};
+use super::api::{ApiError, ApiResult, bad_request, base_url, internal, order_views, qr_svg, registration_status};
+use super::cabinet::{Cabinet, Me};
 use crate::lesson::Lesson;
+use crate::storage::PersonKind;
 use crate::time::unix_now;
-use crate::transaction::{Mark, SemesterPart, Transaction, TxPayload, order_code};
+use crate::transaction::{Mark, SemesterPart, TxPayload, order_code};
 
 pub fn routes() -> Router<Arc<Node>> {
     Router::new()
-        .route("/admin", get(super::web::admin_page))
         .route("/api/admin/students", get(students))
         .route("/api/admin/students/{key}/approve", post(approve))
         .route("/api/admin/register-link", get(register_link))
@@ -37,52 +34,7 @@ pub fn routes() -> Router<Arc<Node>> {
         .route("/api/admin/orders/{id}/issued", post(mark_issued))
 }
 
-/// Пропускает только запросы с паролем панели.
-pub async fn auth(State(node): State<Arc<Node>>, req: Request, next: Next) -> Response {
-    let (Some(_), Some(password)) = (&node.teacher, &node.admin_password) else {
-        return (
-            StatusCode::NOT_FOUND,
-            "На этом узле панель преподавателя не включена: в node.toml нет teacher_key.",
-        )
-            .into_response();
-    };
-    let ok = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Basic "))
-        .and_then(|b| BASE64.decode(b.trim()).ok())
-        .and_then(|b| String::from_utf8(b).ok())
-        .is_some_and(|s| s.split_once(':').is_some_and(|(_, p)| p == password));
-    if ok {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Basic realm=\"UniCoin\", charset=\"UTF-8\"")],
-            "Нужен пароль панели преподавателя (admin_password в node.toml).",
-        )
-            .into_response()
-    }
-}
-
 impl Node {
-    pub(super) fn teacher_key(&self) -> &crate::keys::KeyPair {
-        self.teacher.as_ref().expect("маршруты панели закрыты без ключа преподавателя")
-    }
-
-    /// Подписывает транзакцию ключом преподавателя и отправляет в сеть.
-    pub(super) fn submit_as_teacher(&self, payload: TxPayload) -> Result<String, ApiError> {
-        let tx = Transaction::signed(payload, self.teacher_key());
-        let id = tx.id();
-        let kind = tx.kind();
-        if !self.submit_tx(tx)? {
-            return Err(bad_request("такая транзакция уже ждёт в очереди"));
-        }
-        self.log(format!("преподаватель отправил {kind} {}", &id[..8]));
-        Ok(id)
-    }
-
     fn student_name(&self, key: &str) -> Option<String> {
         self.students().get(key).map(|s| s.name.clone())
     }
@@ -92,12 +44,11 @@ impl Node {
 
 /// Заявки и зарегистрированные студенты. Студенты, которых зарегистрировали
 /// через другой узел, показываются без имени.
-async fn students(State(node): State<Arc<Node>>) -> Json<Value> {
-    let (chain_state, pending) = {
-        let inner = node.lock();
-        (inner.chain.state().clone(), inner.chain.pending_state(&inner.mempool))
-    };
-    let requests = node.students().clone();
+async fn students(State(node): State<Arc<Node>>, Extension(me): Me) -> ApiResult<Value> {
+    me.require(&["teacher", "dean"])?;
+    let (chain_state, pending) = node.states();
+    let mut requests = node.students().clone();
+    requests.retain(|_, i| i.kind == PersonKind::Student);
     let mut keys: Vec<&String> = requests.keys().chain(pending.students.keys()).collect();
     keys.sort();
     keys.dedup();
@@ -125,21 +76,22 @@ async fn students(State(node): State<Arc<Node>>) -> Json<Value> {
                 "student_id": info.map(|i| i.student_id.clone()),
                 "requested_at": info.map(|i| i.requested_at),
                 "status": status,
-                "balance": chain_state.student(key).map_or(0, |s| s.balance),
+                "balance": chain_state.balance(key),
                 "migrate_from": from.map(|(k, name)| json!({ "key": k, "name": name })),
             })
         })
         .collect();
     // Сначала заявки, ждущие подтверждения, потом остальные по имени.
     list.sort_by_key(|s| (s["status"] != "requested", s["name"].as_str().unwrap_or("").to_owned()));
-    Json(json!(list))
+    Ok(Json(json!(list)))
 }
 
-async fn approve(State(node): State<Arc<Node>>, Path(key): Path<String>) -> ApiResult<Value> {
-    let Some(name) = node.student_name(&key) else {
-        return Err(bad_request("заявки с таким ключом нет"));
+async fn approve(State(node): State<Arc<Node>>, Extension(me): Me, Path(key): Path<String>) -> ApiResult<Value> {
+    let info = node.students().get(&key).cloned();
+    let Some(name) = info.filter(|i| i.kind == PersonKind::Student).map(|i| i.name) else {
+        return Err(bad_request("заявки студента с таким ключом нет"));
     };
-    let tx_id = node.submit_as_teacher(TxPayload::RegisterStudent { student: key })?;
+    let tx_id = node.submit_as(&me, |_| TxPayload::RegisterStudent { student: key })?;
     node.log(format!("регистрация подтверждена: {name}"));
     Ok(Json(json!({ "tx_id": tx_id })))
 }
@@ -160,11 +112,16 @@ struct StartLesson {
     geofence: Option<crate::lesson::Geofence>,
 }
 
-async fn start_lesson(State(node): State<Arc<Node>>, Json(req): Json<StartLesson>) -> ApiResult<Value> {
+async fn start_lesson(
+    State(node): State<Arc<Node>>,
+    Extension(me): Me,
+    Json(req): Json<StartLesson>,
+) -> ApiResult<Value> {
+    me.require(&["teacher"])?;
     let Some(subject) = node.config.subject(&req.subject) else {
         return Err(bad_request("такого предмета нет в genesis.json"));
     };
-    if !node.config.teaches(&node.teacher_key().public_key(), &subject.id) {
+    if !node.config.teaches(&me.public_key, &subject.id) {
         return Err(bad_request(format!("предмет «{}» ведёт другой преподаватель", subject.name)));
     }
     let mut lesson = Lesson::new(&subject.id, unix_now());
@@ -184,11 +141,22 @@ async fn start_lesson(State(node): State<Arc<Node>>, Json(req): Json<StartLesson
     Ok(Json(json!({ "id": id })))
 }
 
-async fn lessons(State(node): State<Arc<Node>>) -> Json<Value> {
+/// Пару ведёт преподаватель её предмета: другие кабинеты её не трогают.
+fn my_lesson(node: &Node, me: &Cabinet, id: &str) -> Result<(), ApiError> {
+    let subject = node.lessons().get_mut(id)?.subject.clone();
+    if node.config.teaches(&me.public_key, &subject) {
+        Ok(())
+    } else {
+        Err(bad_request("эту пару ведёт другой преподаватель"))
+    }
+}
+
+async fn lessons(State(node): State<Arc<Node>>, Extension(me): Me) -> Json<Value> {
     let lessons = node.lessons();
     let list: Vec<Value> = lessons
         .open
         .values()
+        .filter(|l| node.config.teaches(&me.public_key, &l.subject))
         .map(|l| {
             json!({
                 "id": l.id,
@@ -203,7 +171,13 @@ async fn lessons(State(node): State<Arc<Node>>) -> Json<Value> {
 }
 
 /// Текущий QR-код (SVG) и список отметившихся. Панель опрашивает его раз в секунду.
-async fn lesson(State(node): State<Arc<Node>>, Path(id): Path<String>, headers: HeaderMap) -> ApiResult<Value> {
+async fn lesson(
+    State(node): State<Arc<Node>>,
+    Extension(me): Me,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    my_lesson(&node, &me, &id)?;
     let (subject, date, code, left, checkins, geofence) = {
         let mut lessons = node.lessons();
         let lesson = lessons.get_mut(&id)?;
@@ -247,14 +221,12 @@ struct StudentRef {
 /// Ручная отметка: помечается как «без подписи студента».
 async fn add_to_lesson(
     State(node): State<Arc<Node>>,
+    Extension(me): Me,
     Path(id): Path<String>,
     Json(req): Json<StudentRef>,
 ) -> ApiResult<Value> {
-    let registered = {
-        let inner = node.lock();
-        inner.chain.pending_state(&inner.mempool).is_registered(&req.student)
-    };
-    if !registered {
+    my_lesson(&node, &me, &id)?;
+    if !node.pending_state().is_registered(&req.student) {
         return Err(bad_request("студент не зарегистрирован"));
     }
     node.lessons().get_mut(&id)?.add_manual(&req.student, unix_now())?;
@@ -263,9 +235,11 @@ async fn add_to_lesson(
 
 async fn remove_from_lesson(
     State(node): State<Arc<Node>>,
+    Extension(me): Me,
     Path(id): Path<String>,
     Json(req): Json<StudentRef>,
 ) -> ApiResult<Value> {
+    my_lesson(&node, &me, &id)?;
     node.lessons().get_mut(&id)?.remove(&req.student)?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -273,13 +247,14 @@ async fn remove_from_lesson(
 /// Закрывает пару: собирает `Attendance` со всеми отметками (с подписями
 /// студентов), подписывает ключом преподавателя и отправляет в сеть.
 /// Пустая пара просто закрывается без транзакции.
-async fn close_lesson(State(node): State<Arc<Node>>, Path(id): Path<String>) -> ApiResult<Value> {
+async fn close_lesson(State(node): State<Arc<Node>>, Extension(me): Me, Path(id): Path<String>) -> ApiResult<Value> {
+    my_lesson(&node, &me, &id)?;
     let lesson = node.lessons().get_mut(&id)?.clone();
     let count = lesson.checkins.len();
     let tx_id = if count == 0 {
         None
     } else {
-        Some(node.submit_as_teacher(lesson.to_payload())?)
+        Some(node.submit_as(&me, |_| lesson.to_payload())?)
     };
     node.lessons().open.remove(&id);
     node.log(format!("пара {id} закрыта, отметок: {count}"));
@@ -289,11 +264,9 @@ async fn close_lesson(State(node): State<Arc<Node>>, Path(id): Path<String>) -> 
 // ---------- оценки ----------
 
 /// Таблица «студенты × Атт 1 / Атт 2 / Финал» по всем предметам.
-async fn grades(State(node): State<Arc<Node>>) -> Json<Value> {
-    let (chain_state, pending) = {
-        let inner = node.lock();
-        (inner.chain.state().clone(), inner.chain.pending_state(&inner.mempool))
-    };
+async fn grades(State(node): State<Arc<Node>>, Extension(me): Me) -> ApiResult<Value> {
+    me.require(&["teacher", "dean"])?;
+    let (chain_state, pending) = node.states();
     let students: Vec<Value> = pending
         .students
         .iter()
@@ -311,7 +284,7 @@ async fn grades(State(node): State<Arc<Node>>) -> Json<Value> {
             json!({ "key": key, "name": node.student_name(key), "grades": grades })
         })
         .collect();
-    Json(json!({ "students": students }))
+    Ok(Json(json!({ "students": students })))
 }
 
 #[derive(Deserialize)]
@@ -322,8 +295,8 @@ struct SetGrade {
     points: u32,
 }
 
-async fn set_grade(State(node): State<Arc<Node>>, Json(req): Json<SetGrade>) -> ApiResult<Value> {
-    let tx_id = node.submit_as_teacher(TxPayload::Grade {
+async fn set_grade(State(node): State<Arc<Node>>, Extension(me): Me, Json(req): Json<SetGrade>) -> ApiResult<Value> {
+    let tx_id = node.submit_as(&me, |_| TxPayload::Grade {
         student: req.student,
         subject: req.subject,
         part: req.part,
@@ -334,11 +307,9 @@ async fn set_grade(State(node): State<Arc<Node>>, Json(req): Json<SetGrade>) -> 
 
 // ---------- заказы ----------
 
-async fn orders(State(node): State<Arc<Node>>) -> Json<Value> {
-    let pending = {
-        let inner = node.lock();
-        inner.chain.pending_state(&inner.mempool)
-    };
+async fn orders(State(node): State<Arc<Node>>, Extension(me): Me) -> ApiResult<Value> {
+    me.require(&["merchant"])?;
+    let pending = node.pending_state();
     let list: Vec<Value> = order_views(&node, &pending, None)
         .into_iter()
         .map(|o| {
@@ -348,20 +319,19 @@ async fn orders(State(node): State<Arc<Node>>) -> Json<Value> {
             v
         })
         .collect();
-    Json(json!(list))
+    Ok(Json(json!(list)))
 }
 
 /// Отметка «Выдано». Хранится вне блокчейна, в `issued.json`.
-async fn mark_issued(State(node): State<Arc<Node>>, Path(id): Path<String>) -> ApiResult<Value> {
+async fn mark_issued(State(node): State<Arc<Node>>, Extension(me): Me, Path(id): Path<String>) -> ApiResult<Value> {
+    me.require(&["merchant"])?;
     let paid = node.lock().chain.state().orders.iter().any(|o| o.id == id);
     if !paid {
         return Err(bad_request("заказ ещё не попал в блок или не существует"));
     }
     let mut issued = node.issued();
     issued.insert(id.clone());
-    node.storage
-        .save_issued(&issued)
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    node.storage.save_issued(&issued).map_err(internal)?;
     node.log(format!("заказ {} выдан", order_code(&id)));
     Ok(Json(json!({ "ok": true })))
 }

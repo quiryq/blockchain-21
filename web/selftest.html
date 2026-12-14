@@ -16,12 +16,14 @@
         что и настоящие транзакции. Откройте эту страницу на телефоне перед демо.
       </p>
       <button class="big" id="run">Проверить</button>
+      <p></p>
+      <button class="big secondary" id="geo">Проверить геопозицию</button>
       <div id="out"></div>
     </div>
   </main>
   <script type="module">
     import { generateIdentity, sign } from '/static/crypto.js';
-    import { api, esc } from '/static/common.js';
+    import { api, esc, getPosition } from '/static/common.js';
     const out = document.getElementById('out');
     const line = (cls, text) => { out.insertAdjacentHTML('beforeend', `<div class="notice ${cls}">${esc(text)}</div>`); };
     document.getElementById('run').addEventListener('click', async () => {
@@ -37,6 +39,19 @@
         const signature = await sign(id, message);
         const r = await api('/api/selftest', { method: 'POST', body: { public_key: id.publicKey, message, signature } });
         line(r.ok ? 'ok' : 'err', r.ok ? 'Узел проверил подпись: всё работает' : 'Узел не принял подпись');
+      } catch (e) {
+        line('err', e.message);
+      }
+    });
+    // Та же функция, что при отметке на паре с геозоной.
+    document.getElementById('geo').addEventListener('click', async () => {
+      out.innerHTML = '';
+      line('', 'Определяю геопозицию… (до 35 секунд)');
+      const started = Date.now();
+      try {
+        const p = await getPosition();
+        const secs = ((Date.now() - started) / 1000).toFixed(1);
+        line('ok', `Геопозиция есть: ${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}, точность ±${Math.round(p.accuracy)} м, за ${secs} с. Отметка с геозоной сработает.`);
       } catch (e) {
         line('err', e.message);
       }

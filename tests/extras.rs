@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use unicoin::chain::Blockchain;
-use unicoin::config::{Shop, ShopItem};
+use unicoin::config::ShopItem;
 use unicoin::keys::KeyPair;
 use unicoin::transaction::{SemesterPart, Transaction, TxPayload, correction_message, submission_message};
 use unicoin::validation::{TxError, validate_tx};
@@ -15,7 +15,7 @@ fn check(net: &Net, chain: &Blockchain, tx: &Transaction) -> Result<(), TxError>
 }
 
 fn balance(chain: &Blockchain, student: &KeyPair) -> u64 {
-    chain.state().student(&student.public_key()).map_or(0, |s| s.balance)
+    chain.state().balance(&student.public_key())
 }
 
 fn grade_of(chain: &Blockchain, student: &KeyPair, subject: &str, part: SemesterPart) -> Option<u32> {
@@ -269,7 +269,7 @@ fn migration_rules() {
 
 #[test]
 fn item_runs_out_of_stock() {
-    let mut shop = Shop::default_catalog();
+    let mut shop = catalog();
     shop.items.push(ShopItem { id: "pen".into(), name: "Ручка".into(), price: 5, stock: Some(1) });
     let net = Net::with_shop(shop);
     let (a, b) = (KeyPair::generate("a"), KeyPair::generate("b"));

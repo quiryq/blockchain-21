@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Json, Path, Query, State};
+use axum::extract::{Extension, Json, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -15,7 +15,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Node;
-use super::api::{ApiError, ApiResult, bad_request, base_url, qr_svg};
+use super::api::{ApiError, ApiResult, bad_request, base_url, internal, qr_svg};
+use super::cabinet::Me;
 use crate::keys::verify_signature;
 use crate::time::unix_now;
 use crate::transaction::{SemesterPart, TxPayload, transcript_access_message};
@@ -50,14 +51,10 @@ fn unauthorized(message: &str) -> ApiError {
     ApiError(StatusCode::UNAUTHORIZED, message.to_owned())
 }
 
-/// Транскрипт для самого студента. Ключи студентов видны в обозревателе,
-/// поэтому телефон доказывает, что ключ его: заголовок
+/// Проверяет, что запрос прислал владелец ключа. Ключи студентов видны
+/// в обозревателе, поэтому телефон доказывает, что ключ его: заголовок
 /// `x-unicoin-auth: <время>.<подпись строки transcript_access_message>`.
-async fn student_transcript(
-    State(node): State<Arc<Node>>,
-    Path(key): Path<String>,
-    headers: HeaderMap,
-) -> ApiResult<Value> {
+pub fn check_owner(headers: &HeaderMap, key: &str) -> Result<(), ApiError> {
     let auth = headers
         .get("x-unicoin-auth")
         .and_then(|v| v.to_str().ok())
@@ -67,9 +64,19 @@ async fn student_transcript(
     if unix_now().abs_diff(ts) > AUTH_WINDOW {
         return Err(unauthorized("подпись устарела: проверьте время на телефоне"));
     }
-    if !verify_signature(&key, transcript_access_message(&key, ts).as_bytes(), signature) {
+    if !verify_signature(key, transcript_access_message(key, ts).as_bytes(), signature) {
         return Err(unauthorized("подпись недействительна"));
     }
+    Ok(())
+}
+
+/// Транскрипт для самого студента.
+async fn student_transcript(
+    State(node): State<Arc<Node>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    check_owner(&headers, &key)?;
     if !node.lock().chain.state().is_registered(&key) {
         return Err(ApiError(StatusCode::NOT_FOUND, "студент ещё не зарегистрирован".into()));
     }
@@ -105,13 +112,15 @@ async fn verify(State(node): State<Arc<Node>>, Query(q): Query<VerifyQuery>) -> 
     }))
 }
 
-// ---------- профиль в панели ----------
+// ---------- профиль в кабинете ----------
 
 async fn get_profile(
     State(node): State<Arc<Node>>,
+    Extension(me): Me,
     Path(key): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Value> {
+    me.require(&["teacher", "dean"])?;
     let Some(info) = node.students().get(&key).cloned() else {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -139,17 +148,15 @@ struct SaveProfile {
 }
 
 /// Сохраняет профиль вне цепочки и записывает его хеш в цепочку
-/// (транзакция `ProfileAnchor`, подписанная преподавателем).
+/// (транзакция `ProfileAnchor`, подписанная этим кабинетом).
 async fn save_profile(
     State(node): State<Arc<Node>>,
+    Extension(me): Me,
     Path(key): Path<String>,
     Json(req): Json<SaveProfile>,
 ) -> ApiResult<Value> {
-    let registered = {
-        let inner = node.lock();
-        inner.chain.pending_state(&inner.mempool).is_registered(&key)
-    };
-    if !registered {
+    me.require(&["teacher", "dean"])?;
+    if !node.pending_state().is_registered(&key) {
         return Err(bad_request("студент ещё не зарегистрирован"));
     }
     let profile = Profile {
@@ -166,23 +173,17 @@ async fn save_profile(
         };
         info.profile = profile;
         let info = info.clone();
-        node.storage
-            .save_students(&students)
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        node.storage.save_students(&students).map_err(internal)?;
         info
     };
 
     let hash = profile_hash(&info);
-    let current = {
-        let inner = node.lock();
-        let pending = inner.chain.pending_state(&inner.mempool);
-        pending.student(&key).and_then(|s| s.profile_anchor.clone())
-    };
+    let current = node.pending_state().student(&key).and_then(|s| s.profile_anchor.clone());
     // Такой же хеш уже записан или ждёт в очереди — новая транзакция не нужна.
     let tx_id = if current.as_ref().is_some_and(|a| a.hash == hash) {
         None
     } else {
-        Some(node.submit_as_teacher(TxPayload::ProfileAnchor {
+        Some(node.submit_as(&me, |_| TxPayload::ProfileAnchor {
             student: key,
             profile_hash: hash.clone(),
             version: current.map_or(1, |a| a.version + 1),
@@ -227,7 +228,8 @@ fn csv_field(field: &str) -> String {
 }
 
 /// Оценки по подтверждённой цепочке: студент × предмет.
-async fn export_grades(State(node): State<Arc<Node>>) -> Response {
+async fn export_grades(State(node): State<Arc<Node>>, Extension(me): Me) -> Result<Response, ApiError> {
+    me.require(&["teacher", "dean"])?;
     let state = node.lock().chain.state().clone();
     let students = node.students().clone();
     let mut rows = vec![
@@ -263,11 +265,12 @@ async fn export_grades(State(node): State<Arc<Node>>) -> Response {
             ]);
         }
     }
-    csv_response("grades.csv", rows)
+    Ok(csv_response("grades.csv", rows))
 }
 
 /// Посещаемость по подтверждённой цепочке: одна строка — одна отметка.
-async fn export_attendance(State(node): State<Arc<Node>>) -> Response {
+async fn export_attendance(State(node): State<Arc<Node>>, Extension(me): Me) -> Result<Response, ApiError> {
+    me.require(&["teacher", "dean"])?;
     let state = node.lock().chain.state().clone();
     let students = node.students().clone();
     let mut lines: Vec<Vec<String>> = Vec::new();
@@ -292,5 +295,5 @@ async fn export_attendance(State(node): State<Arc<Node>>) -> Response {
             .to_vec(),
     ];
     rows.extend(lines);
-    csv_response("attendance.csv", rows)
+    Ok(csv_response("attendance.csv", rows))
 }

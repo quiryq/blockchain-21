@@ -1,18 +1,18 @@
-//! Исправления оценок (преподаватель + деканат), домашние задания и сдачи
+//! Исправления оценок (преподаватель + офис регистратора), домашние задания и сдачи
 //! с отметкой времени, перенос студента на новый телефон.
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Json, Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Extension, Json, Path, State};
 use axum::routing::{get, post};
 use rand::Rng;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Node;
-use super::api::{ApiError, ApiResult, bad_request};
+use super::api::{ApiError, ApiResult, bad_request, internal};
+use super::cabinet::Me;
 use crate::keys::is_valid_public_key;
 use crate::storage::CorrectionRequest;
 use crate::time::unix_now;
@@ -36,17 +36,11 @@ fn random_id(prefix: &str) -> String {
     format!("{prefix}-{:08x}", rand::thread_rng().r#gen::<u32>())
 }
 
-fn internal(e: anyhow::Error) -> ApiError {
-    ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
-}
-
 impl Node {
-    fn person_name(&self, key: &str) -> String {
-        if let Some(t) = self.config.teacher(key) {
-            return t.name.clone();
-        }
-        if let Some(d) = self.config.dean(key) {
-            return d.name.clone();
+    /// Имя человека для кабинетов: из genesis.json или из заявки на регистрацию.
+    pub(super) fn person_name(&self, key: &str) -> String {
+        if let Some(name) = self.config.staff_name(key) {
+            return name.to_owned();
         }
         self.students()
             .get(key)
@@ -70,10 +64,14 @@ struct NewCorrection {
 }
 
 /// Преподаватель предлагает исправление и подписывает его своим ключом.
-/// В цепочку оно попадёт, только когда деканат поставит вторую подпись.
-async fn propose_correction(State(node): State<Arc<Node>>, Json(req): Json<NewCorrection>) -> ApiResult<Value> {
-    let teacher = node.teacher_key();
-    let teacher_key = teacher.public_key();
+/// В цепочку оно попадёт, только когда офис регистратора поставит вторую подпись.
+async fn propose_correction(
+    State(node): State<Arc<Node>>,
+    Extension(me): Me,
+    Json(req): Json<NewCorrection>,
+) -> ApiResult<Value> {
+    me.require(&["teacher"])?;
+    let teacher_key = me.public_key.clone();
     let Some(subject) = node.config.subject(&req.subject) else {
         return Err(bad_request("такого предмета нет"));
     };
@@ -108,7 +106,7 @@ async fn propose_correction(State(node): State<Arc<Node>>, Json(req): Json<NewCo
         .iter()
         .any(|r| r.student == req.student && r.subject == subject.id && r.part == req.part);
     if duplicate {
-        return Err(bad_request("по этой оценке уже есть заявка, она ждёт деканата"));
+        return Err(bad_request("по этой оценке уже есть заявка, она ждёт офис регистратора"));
     }
     let message = correction_message(&req.student, &subject.id, req.part, old, req.new_points, revision, &reason, &teacher_key);
     let request = CorrectionRequest {
@@ -121,7 +119,7 @@ async fn propose_correction(State(node): State<Arc<Node>>, Json(req): Json<NewCo
         revision,
         reason,
         teacher: teacher_key,
-        teacher_signature: teacher.sign(message.as_bytes()),
+        teacher_signature: me.key.sign(message.as_bytes()),
         created_at: unix_now(),
     };
     requests.push(request.clone());
@@ -136,8 +134,9 @@ async fn propose_correction(State(node): State<Arc<Node>>, Json(req): Json<NewCo
     Ok(Json(json!({ "id": request.id })))
 }
 
-/// Заявки, ждущие деканата, и история исправлений из цепочки.
-async fn corrections(State(node): State<Arc<Node>>) -> Json<Value> {
+/// Заявки, ждущие офиса регистратора, и история исправлений из цепочки.
+async fn corrections(State(node): State<Arc<Node>>, Extension(me): Me) -> ApiResult<Value> {
+    me.require(&["teacher", "dean"])?;
     let state = node.pending_state();
     let requests: Vec<Value> = node
         .correction_requests()
@@ -177,46 +176,35 @@ async fn corrections(State(node): State<Arc<Node>>) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!({
-        "dean": node.dean.as_ref().map(|d| d.name()),
-        "deans_in_genesis": !node.config.genesis.deans.is_empty(),
-        "requests": requests,
-        "history": history,
-    }))
+    Ok(Json(json!({ "can_approve": me.has("dean"), "requests": requests, "history": history })))
 }
 
-/// Деканат ставит вторую подпись: транзакция с обеими подписями уходит в сеть.
-async fn approve_correction(State(node): State<Arc<Node>>, Path(id): Path<String>) -> ApiResult<Value> {
-    let Some(dean) = node.dean.as_ref() else {
-        return Err(bad_request("на этом узле нет ключа деканата (dean_key в node.toml)"));
-    };
+/// Офис регистратора ставит вторую подпись: транзакция с обеими подписями
+/// уходит в сеть.
+async fn approve_correction(State(node): State<Arc<Node>>, Extension(me): Me, Path(id): Path<String>) -> ApiResult<Value> {
+    me.require(&["dean"])?;
     let Some(r) = node.correction_requests().iter().find(|r| r.id == id).cloned() else {
         return Err(bad_request("заявка не найдена"));
     };
-    let tx = Transaction::signed(
-        TxPayload::GradeCorrection {
-            student: r.student.clone(),
-            subject: r.subject.clone(),
-            part: r.part,
-            old_points: r.old_points,
-            new_points: r.new_points,
-            revision: r.revision,
-            reason: r.reason.clone(),
-            teacher: r.teacher.clone(),
-            teacher_signature: r.teacher_signature.clone(),
-        },
-        dean,
-    );
-    let tx_id = tx.id();
-    node.submit_tx(tx)?;
+    let tx_id = node.submit_as(&me, |_| TxPayload::GradeCorrection {
+        student: r.student,
+        subject: r.subject,
+        part: r.part,
+        old_points: r.old_points,
+        new_points: r.new_points,
+        revision: r.revision,
+        reason: r.reason,
+        teacher: r.teacher,
+        teacher_signature: r.teacher_signature,
+    })?;
     let mut requests = node.correction_requests();
     requests.retain(|x| x.id != id);
     node.save_corrections(&requests)?;
-    node.log(format!("деканат одобрил исправление {id}"));
     Ok(Json(json!({ "tx_id": tx_id })))
 }
 
-async fn reject_correction(State(node): State<Arc<Node>>, Path(id): Path<String>) -> ApiResult<Value> {
+async fn reject_correction(State(node): State<Arc<Node>>, Extension(me): Me, Path(id): Path<String>) -> ApiResult<Value> {
+    me.require(&["dean"])?;
     let mut requests = node.correction_requests();
     let before = requests.len();
     requests.retain(|x| x.id != id);
@@ -237,9 +225,13 @@ struct NewAssignment {
     deadline: u64,
 }
 
-async fn create_assignment(State(node): State<Arc<Node>>, Json(req): Json<NewAssignment>) -> ApiResult<Value> {
+async fn create_assignment(
+    State(node): State<Arc<Node>>,
+    Extension(me): Me,
+    Json(req): Json<NewAssignment>,
+) -> ApiResult<Value> {
     let id = random_id("a");
-    let tx_id = node.submit_as_teacher(TxPayload::Assignment {
+    let tx_id = node.submit_as(&me, |_| TxPayload::Assignment {
         id: id.clone(),
         subject: req.subject,
         title: req.title.trim().to_owned(),
@@ -249,7 +241,8 @@ async fn create_assignment(State(node): State<Arc<Node>>, Json(req): Json<NewAss
 }
 
 /// Задания (новые сверху) со всеми сдачами.
-async fn assignments(State(node): State<Arc<Node>>) -> Json<Value> {
+async fn assignments(State(node): State<Arc<Node>>, Extension(me): Me) -> ApiResult<Value> {
+    me.require(&["teacher", "dean"])?;
     let state = node.pending_state();
     let mut list: Vec<_> = state.assignments.values().collect();
     list.sort_by_key(|a| std::cmp::Reverse(a.deadline));
@@ -282,7 +275,7 @@ async fn assignments(State(node): State<Arc<Node>>) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!(list))
+    Ok(Json(json!(list)))
 }
 
 #[derive(Deserialize)]
@@ -293,7 +286,8 @@ struct CheckFile {
 
 /// Проверка присланного файла: браузер считает его SHA-256, узел ищет
 /// такую сдачу в цепочке.
-async fn check_file(State(node): State<Arc<Node>>, Json(req): Json<CheckFile>) -> ApiResult<Value> {
+async fn check_file(State(node): State<Arc<Node>>, Extension(me): Me, Json(req): Json<CheckFile>) -> ApiResult<Value> {
+    me.require(&["teacher", "dean"])?;
     if !is_hex_hash(&req.file_hash) {
         return Err(bad_request("неверный хеш файла"));
     }
@@ -350,27 +344,20 @@ struct MigrateRequest {
 }
 
 /// Переносит студента со старого ключа на новый (заявку с нового телефона).
-/// Подписывает деканат, если его ключ есть на узле, иначе преподаватель.
+/// Подписывает офис регистратора или преподаватель.
 async fn migrate(
     State(node): State<Arc<Node>>,
+    Extension(me): Me,
     Path(new): Path<String>,
     Json(req): Json<MigrateRequest>,
 ) -> ApiResult<Value> {
     if !is_valid_public_key(&new) || !node.students().contains_key(&new) {
         return Err(bad_request("заявки с новым ключом нет"));
     }
-    let signer = node.dean.as_ref().unwrap_or_else(|| node.teacher_key());
-    let tx = Transaction::signed(
-        TxPayload::MigrateStudent {
-            old: req.old.clone(),
-            new: new.clone(),
-        },
-        signer,
-    );
-    let tx_id = tx.id();
-    if !node.submit_tx(tx)? {
-        return Err(bad_request("перенос уже отправлен"));
-    }
+    let tx_id = node.submit_as(&me, |_| TxPayload::MigrateStudent {
+        old: req.old.clone(),
+        new: new.clone(),
+    })?;
     // Профиль (ЕНТ, прошлые семестры) переходит к новой заявке.
     {
         let mut students = node.students();

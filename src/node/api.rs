@@ -1,4 +1,4 @@
-//! Открытое API: телефон студента, обозреватель блоков и сведения о сети.
+//! Открытое API: телефон студента или сотрудника, обозреватель и сведения о сети.
 
 use std::sync::Arc;
 
@@ -15,6 +15,7 @@ use crate::block::Block;
 use crate::keys::{is_valid_public_key, verify_signature};
 use crate::lesson::CheckinError;
 use crate::state::{BADGES, State as ChainState};
+use crate::storage::PersonKind;
 use crate::time::unix_now;
 use crate::transaction::{SemesterPart, Transaction, TxPayload, checkin_message, order_code};
 use crate::validation::{TxError, validate_chain};
@@ -42,6 +43,10 @@ pub type ApiResult<T> = Result<Json<T>, ApiError>;
 
 pub fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, message.into())
+}
+
+pub fn internal(e: anyhow::Error) -> ApiError {
+    ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
 }
 
 impl IntoResponse for ApiError {
@@ -94,7 +99,8 @@ async fn info(State(node): State<Arc<Node>>) -> Json<Value> {
     let g = &node.config.genesis;
     Json(json!({
         "node": node.name,
-        "panel": node.teacher.is_some(),
+        "tenge_per_point": g.tenge_per_point,
+        "roles": g.roles,
         "network_start": g.network_start,
         "slot_seconds": g.slot_seconds,
         "validators": g.validators,
@@ -104,11 +110,6 @@ async fn info(State(node): State<Arc<Node>>) -> Json<Value> {
         "shop": node.config.shop.items,
         "parking": node.config.parking(),
         "parts": SemesterPart::ALL.map(|p| json!({ "id": p, "label": p.label(), "max": p.max_points() })),
-        // Предметы преподавателя, чей ключ лежит на этом узле (для панели).
-        "my_subjects": node.teacher.as_ref().map(|t| {
-            node.config.teacher_subjects(&t.public_key()).iter().map(|s| s.id.clone()).collect::<Vec<_>>()
-        }),
-        "dean": node.dean.as_ref().map(|d| d.name()),
         "deans": g.deans,
     }))
 }
@@ -152,11 +153,15 @@ async fn validate(State(node): State<Arc<Node>>) -> Json<Value> {
 struct RegisterRequest {
     public_key: String,
     name: String,
+    /// Номер студенческого или должность сотрудника.
     student_id: String,
+    #[serde(default)]
+    kind: PersonKind,
 }
 
-/// Заявка на регистрацию. В цепочку она попадёт, когда преподаватель
-/// подтвердит её в панели (транзакция `RegisterStudent`).
+/// Заявка на регистрацию. В цепочку она попадёт, когда её подтвердят
+/// в кабинете: студента — преподаватель или офис регистратора, сотрудника —
+/// бухгалтерия.
 async fn register(State(node): State<Arc<Node>>, Json(req): Json<RegisterRequest>) -> ApiResult<Value> {
     let name = req.name.trim();
     let student_id = req.student_id.trim();
@@ -167,9 +172,13 @@ async fn register(State(node): State<Arc<Node>>, Json(req): Json<RegisterRequest
         return Err(bad_request("укажите имя (до 100 символов)"));
     }
     if student_id.is_empty() || student_id.chars().count() > 30 {
-        return Err(bad_request("укажите номер студенческого (до 30 символов)"));
+        let what = match req.kind {
+            PersonKind::Student => "номер студенческого",
+            PersonKind::Employee => "должность",
+        };
+        return Err(bad_request(format!("укажите: {what} (до 30 символов)")));
     }
-    if node.lock().chain.state().is_registered(&req.public_key) {
+    if node.lock().chain.state().is_person(&req.public_key) {
         return Err(bad_request("этот ключ уже зарегистрирован"));
     }
     let mut students = node.students();
@@ -177,6 +186,7 @@ async fn register(State(node): State<Arc<Node>>, Json(req): Json<RegisterRequest
     let info = students.entry(req.public_key.clone()).or_default();
     info.name = name.to_owned();
     info.student_id = student_id.to_owned();
+    info.kind = req.kind;
     info.requested_at = unix_now();
     node.storage
         .save_students(&students)
@@ -191,6 +201,7 @@ async fn register(State(node): State<Arc<Node>>, Json(req): Json<RegisterRequest
 struct HistoryView {
     amount: i64,
     description: String,
+    marked: bool,
     time: Option<u64>,
     block: Option<u64>,
     pending: bool,
@@ -258,11 +269,11 @@ pub fn order_views(node: &Node, state: &ChainState, student: Option<&str>) -> Ve
 
 /// Статус регистрации: в цепочке, ждёт блока, ждёт подтверждения, неизвестен.
 pub fn registration_status(node: &Node, chain_state: &ChainState, pending: &ChainState, key: &str) -> &'static str {
-    if chain_state.is_registered(key) {
+    if chain_state.is_person(key) {
         "registered"
     } else if pending.migrations.contains_key(key) {
         "migrated"
-    } else if pending.is_registered(key) {
+    } else if pending.is_person(key) {
         "approving"
     } else if node.students().contains_key(key) {
         "requested"
@@ -271,34 +282,79 @@ pub fn registration_status(node: &Node, chain_state: &ChainState, pending: &Chai
     }
 }
 
-/// Баланс, история, оценки, посещаемость по частям семестра и заказы.
-async fn student(State(node): State<Arc<Node>>, Path(key): Path<String>) -> ApiResult<Value> {
+/// Операции по счёту, новые сверху.
+pub fn history_view(state: &ChainState, account: &str, limit: usize) -> Value {
+    let list = state.ledger.history.get(account).map(Vec::as_slice).unwrap_or_default();
+    list.iter()
+        .rev()
+        .take(limit)
+        .map(|h| {
+            json!(HistoryView {
+                amount: h.amount,
+                description: h.description.clone(),
+                marked: h.marked,
+                time: h.at.map(|a| a.timestamp),
+                block: h.at.map(|a| a.block),
+                // Стартовый выпуск записан в genesis.json, а не в блоке.
+                pending: h.at.is_none() && h.description != crate::state::INITIAL_ISSUE,
+            })
+        })
+        .collect()
+}
+
+/// Расчётные листы сотрудника из выплаченных ведомостей, новые сверху.
+fn payslips(state: &ChainState, key: &str) -> Vec<Value> {
+    let mut cases: Vec<_> = state.cases.values().filter(|c| c.contract == "payroll").collect();
+    cases.sort_by_key(|c| std::cmp::Reverse(c.number));
+    cases
+        .into_iter()
+        .filter(|c| c.data["steps"][1]["state"] == "done")
+        .filter_map(|c| {
+            let mut row = c.data["rows"].as_array()?.iter().find(|r| r["key"] == key)?.clone();
+            row["period"] = c.data["period"].clone();
+            row["case"] = json!(c.id);
+            Some(row)
+        })
+        .collect()
+}
+
+/// Баланс, история, оценки, посещаемость по частям семестра, заявки и заказы.
+/// Всё это и так выводится из блокчейна. Имя и госномер — нет: их узел отдаёт
+/// только владельцу ключа, который подписал запрос.
+async fn student(
+    State(node): State<Arc<Node>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
     if !is_valid_public_key(&key) {
         return Err(bad_request("неверный публичный ключ"));
     }
+    let owner = super::records::check_owner(&headers, &key).is_ok();
     let (chain_state, pending) = {
         let inner = node.lock();
         (inner.chain.state().clone(), inner.chain.pending_state(&inner.mempool))
     };
     let status = registration_status(&node, &chain_state, &pending, &key);
-    let name = node.students().get(&key).map(|s| s.name.clone());
-    let balance = chain_state.student(&key).map_or(0, |s| s.balance);
-    let Some(s) = pending.student(&key) else {
-        return Ok(Json(json!({ "public_key": key, "name": name, "status": status })));
-    };
+    let name = node.students().get(&key).filter(|_| owner).map(|s| s.name.clone());
+    let kind = node.students().get(&key).map(|s| s.kind).unwrap_or_default();
+    if !pending.is_person(&key) {
+        return Ok(Json(json!({ "public_key": key, "name": name, "status": status, "kind": kind })));
+    }
+    // Сотрудник держит деньги и получает зарплату, но оценок у него нет.
+    let nobody = crate::state::StudentState::default();
+    let is_employee = pending.employees.contains(&key);
+    let s = pending.student(&key).unwrap_or(&nobody);
+    let purse = pending.ledger.purse(&key);
 
-    let history: Vec<HistoryView> = s
-        .history
-        .iter()
-        .rev()
-        .map(|h| HistoryView {
-            amount: h.amount,
-            description: h.description.clone(),
-            time: h.at.map(|a| a.timestamp),
-            block: h.at.map(|a| a.block),
-            pending: h.at.is_none(),
-        })
-        .collect();
+    let view = |c| super::cases::case_view(&node, &pending, c, &key, None);
+    let mut mine: Vec<_> = pending.cases.values().filter(|c| c.applicant == key).collect();
+    mine.sort_by_key(|c| std::cmp::Reverse(c.number));
+    let cases: Vec<Value> = mine.into_iter().map(view).collect();
+    // Выборы видят все студенты, а бюллетень у каждого свой. Идущие — сверху.
+    let mut elections: Vec<_> =
+        pending.cases.values().filter(|c| c.contract == "election" && !is_employee).collect();
+    elections.sort_by_key(|c| (c.closed, std::cmp::Reverse(c.number)));
+    let elections: Vec<Value> = elections.into_iter().map(view).collect();
     let subjects = &node.config.genesis.subjects;
     let grades: Vec<GradesView> = subjects
         .iter()
@@ -335,16 +391,30 @@ async fn student(State(node): State<Arc<Node>>, Path(key): Path<String>) -> ApiR
         "public_key": key,
         "name": name,
         "status": status,
-        "balance": balance,
-        "pending_balance": s.balance,
-        "next_nonce": s.nonce + 1,
-        "history": history,
+        "kind": if is_employee { PersonKind::Employee } else { PersonKind::Student },
+        "balance": chain_state.balance(&key),
+        "pending_balance": purse.total(),
+        "free": purse.free,
+        "marked": purse.marked,
+        // Начислено, но в фонде университета пока нет денег.
+        "waiting": pending.ledger.debts.iter().filter(|d| d.student == key).map(|d| d.amount).sum::<u64>(),
+        "held": pending.cases.values().filter(|c| c.payer == key).map(|c| c.held.total()).sum::<u64>(),
+        "next_nonce": pending.nonce(&key) + 1,
+        "history": history_view(&pending, &key, 200),
+        "cases": cases,
+        "elections": elections,
+        "documents": super::documents::list(&pending, &key),
+        "payslips": payslips(&pending, &key),
         "grades": grades,
         "attendance": attendance,
         "orders": order_views(&node, &pending, Some(&key)),
         "parking": super::parking::sessions(&node, &pending, unix_now())
             .into_iter()
             .filter(|p| p.student == key)
+            .map(|mut p| {
+                p.plate = p.plate.filter(|_| owner);
+                p
+            })
             .collect::<Vec<_>>(),
         "badges": BADGES.iter().map(|b| json!({
             "id": b.id,
@@ -448,8 +518,8 @@ struct PurchaseRequest {
     signature: String,
 }
 
-/// Подписанная студентом покупка. Монеты сжигаются, когда она попадёт в блок;
-/// код заказа известен сразу.
+/// Подписанная на телефоне покупка. Тенге уходят на счёт магазина, когда она
+/// попадёт в блок; код заказа известен сразу.
 async fn purchase(State(node): State<Arc<Node>>, Json(req): Json<PurchaseRequest>) -> ApiResult<Value> {
     let tx = Transaction {
         payload: TxPayload::Purchase {

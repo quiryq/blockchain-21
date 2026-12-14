@@ -78,6 +78,12 @@ export async function forgetIdentity() {
   await withStore('readwrite', (s) => s.delete('me'));
 }
 
+/// Одноразовые ключи для голосования лежат рядом с основным.
+export const saveItem = (name, value) => withStore('readwrite', (s) => s.put(value, name));
+export const loadItem = async (name) => {
+  try { return (await withStore('readonly', (s) => s.get(name))) || null; } catch { return null; }
+};
+
 /// Подпись строки `message` (UTF-8) в hex.
 export async function sign(id, message) {
   const data = new TextEncoder().encode(message);
@@ -100,3 +106,40 @@ export const transcriptAccessMessage = (student, timestamp) =>
   `unicoin|transcript|${student}|${timestamp}`;
 export const submissionMessage = (assignment, fileHash, student) =>
   `unicoin|submit|${assignment}|${fileHash}|${student}`;
+
+// ---------- цифровой тенге и смарт-контракты ----------
+
+export async function sha256Text(text) {
+  return toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))));
+}
+
+/// Хеш аргументов вызова: `<длина>:<ключ>=<длина>:<значение>;` по порядку
+/// ключей, длины в байтах UTF-8. То же считает args_hash в src/transaction.rs.
+export async function argsHash(args) {
+  const size = (s) => new TextEncoder().encode(s).length;
+  const text = Object.keys(args).sort().map((k) => `${size(k)}:${k}=${size(args[k])}:${args[k]};`).join('');
+  return sha256Text(text);
+}
+
+/// Что подписывается для каждого типа операции (signing_bytes на Rust).
+async function payloadMessage(p, signer) {
+  switch (p.type) {
+    case 'Transfer': return `unicoin|transfer|${p.to}|${p.amount}|${p.nonce}|${signer}`;
+    case 'Redeem': return `unicoin|redeem|${p.account}|${p.amount}|${p.nonce}|${signer}`;
+    case 'OpenCase': return `unicoin|open|${p.contract}|${await argsHash(p.args)}|${p.nonce}|${signer}`;
+    case 'CallCase': return `unicoin|call|${p.case}|${p.action}|${await argsHash(p.args)}|${p.nonce}|${signer}`;
+    default: throw new Error(`неизвестная операция ${p.type}`);
+  }
+}
+
+/// Готовая транзакция: её можно сразу отправлять в /api/tx.
+export async function signTx(id, payload) {
+  const signer = id.publicKey;
+  return { payload, signer, signature: await sign(id, await payloadMessage(payload, signer)) };
+}
+
+/// Поля заявки, которые остаются вне блокчейна: соль и хеш для `private_hash`.
+export async function sealPrivate(fields) {
+  const salt = toHex(crypto.getRandomValues(new Uint8Array(16)));
+  return { sealed: { salt, fields }, hash: await argsHash({ ...fields, salt }) };
+}

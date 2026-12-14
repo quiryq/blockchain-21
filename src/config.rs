@@ -58,6 +58,27 @@ pub struct Subject {
     pub credits: u32,
 }
 
+/// Роли, которые назначаются в `genesis.json`. Преподаватели, офис регистратора
+/// и валидаторы записаны в своих списках.
+pub const ROLES: [(&str, &str); 8] = [
+    ("issuer", "Нацбанк (учебная модель)"),
+    ("rector", "Ректорат"),
+    ("accountant", "Бухгалтерия"),
+    ("merchant", "Кафе и магазин"),
+    ("dorm", "Комендант общежития"),
+    ("library", "Библиотека"),
+    ("military", "Военно-учётный стол"),
+    ("election", "Избирательная комиссия"),
+];
+
+/// Сотрудник с ролью: Нацбанк (модель), ректорат, бухгалтерия и другие.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleHolder {
+    pub role: String,
+    pub name: String,
+    pub public_key: String,
+}
+
 /// Содержимое `genesis.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Genesis {
@@ -67,7 +88,7 @@ pub struct Genesis {
     /// Порядок важен: слот `n` принадлежит `validators[n % len]`.
     pub validators: Vec<Member>,
     pub teachers: Vec<Teacher>,
-    /// Учебная часть деканата: вторая подпись под исправлением оценки.
+    /// Офис регистратора: вторая подпись под исправлением оценки.
     /// В старых `genesis.json` поля нет — исправления там недоступны.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deans: Vec<Member>,
@@ -75,6 +96,16 @@ pub struct Genesis {
     /// Первый день семестра, `YYYY-MM-DD`. По нему посещения делятся
     /// на части семестра: недели 1–7, 8–14 и всё, что дальше.
     pub semester_start: String,
+    /// Сколько тенге стоит один балл. Поле обязательное: по нему сеть
+    /// с цифровым тенге отличается от старых сетей с монетами.
+    pub tenge_per_point: u64,
+    /// Ректорат, бухгалтерия, Нацбанк (модель) и остальные роли.
+    #[serde(default)]
+    pub roles: Vec<RoleHolder>,
+    /// Выпуск на счёт университета при старте сети (0 — всё выпускает
+    /// эмитент отдельными транзакциями).
+    #[serde(default)]
+    pub initial_issue: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +128,7 @@ pub struct ParkingTariff {
 impl Default for ParkingTariff {
     fn default() -> Self {
         ParkingTariff {
-            price_per_hour: 10,
+            price_per_hour: 200,
             hours: vec![1, 2, 4],
         }
     }
@@ -124,12 +155,12 @@ impl Shop {
         };
         Shop {
             items: vec![
-                item("tea", "Чай", 15, None),
-                item("coffee", "Кофе", 20, None),
-                item("stickers", "Стикерпак", 30, Some(20)),
-                item("mug", "Кружка с логотипом", 100, Some(10)),
-                item("tshirt", "Футболка", 150, Some(5)),
-                item("hoodie", "Худи", 300, Some(3)),
+                item("tea", "Чай", 300, None),
+                item("coffee", "Кофе", 400, None),
+                item("stickers", "Стикерпак", 600, Some(20)),
+                item("mug", "Кружка с логотипом", 2_000, Some(10)),
+                item("tshirt", "Футболка", 3_000, Some(5)),
+                item("hoodie", "Худи", 6_000, Some(3)),
             ],
             parking: Some(ParkingTariff::default()),
         }
@@ -156,11 +187,16 @@ impl ChainConfig {
             .iter()
             .chain(&genesis.deans)
             .map(|m| (&m.name, &m.public_key))
-            .chain(genesis.teachers.iter().map(|t| (&t.name, &t.public_key)));
+            .chain(genesis.teachers.iter().map(|t| (&t.name, &t.public_key)))
+            .chain(genesis.roles.iter().map(|r| (&r.name, &r.public_key)));
         for (name, key) in members {
             ensure!(is_valid_public_key(key), "у «{name}» неверный публичный ключ");
             ensure!(keys.insert(key), "ключ «{name}» встречается дважды");
         }
+        for r in &genesis.roles {
+            ensure!(ROLES.iter().any(|(id, _)| *id == r.role), "неизвестная роль «{}»", r.role);
+        }
+        ensure!((1..=100_000).contains(&genesis.tenge_per_point), "tenge_per_point — от 1 до 100000");
         let mut ids = HashSet::new();
         for s in &genesis.subjects {
             ensure!(is_valid_id(&s.id), "id предмета «{}»: только a-z, 0-9, - и _", s.id);
@@ -204,7 +240,16 @@ impl ChainConfig {
     }
 
     pub fn load(genesis_path: &Path, shop_path: &Path) -> anyhow::Result<Self> {
-        let genesis = read_json(genesis_path)?;
+        let raw: serde_json::Value = read_json(genesis_path)?;
+        if raw.get("tenge_per_point").is_none() {
+            bail!(
+                "{}: сеть создана до появления цифрового тенге и с новой версией несовместима. \
+                 Создайте новую сеть (скрипт без -Keep)",
+                genesis_path.display()
+            );
+        }
+        let genesis = serde_json::from_value(raw)
+            .with_context(|| format!("{} заполнен неверно", genesis_path.display()))?;
         let shop = read_json(shop_path)?;
         Self::new(genesis, shop).with_context(|| {
             format!("{} или {} заполнены неверно", genesis_path.display(), shop_path.display())
@@ -252,6 +297,28 @@ impl ChainConfig {
 
     pub fn is_dean(&self, key: &str) -> bool {
         self.dean(key).is_some()
+    }
+
+    /// Есть ли у ключа роль: любая из [`ROLES`], а также `teacher`, `dean`, `validator`.
+    pub fn has_role(&self, key: &str, role: &str) -> bool {
+        match role {
+            "teacher" => self.is_teacher(key),
+            "dean" => self.is_dean(key),
+            "validator" => self.validator(key).is_some(),
+            _ => self.genesis.roles.iter().any(|r| r.role == role && r.public_key == key),
+        }
+    }
+
+    /// Имя сотрудника университета по ключу.
+    pub fn staff_name(&self, key: &str) -> Option<&str> {
+        let g = &self.genesis;
+        g.roles
+            .iter()
+            .find(|r| r.public_key == key)
+            .map(|r| r.name.as_str())
+            .or_else(|| self.teacher(key).map(|t| t.name.as_str()))
+            .or_else(|| self.dean(key).map(|d| d.name.as_str()))
+            .or_else(|| self.validator(key).map(|v| v.name.as_str()))
     }
 
     /// Ведёт ли преподаватель `key` предмет `subject`.
@@ -319,12 +386,23 @@ struct NodeToml {
     genesis: PathBuf,
     shop: PathBuf,
     validator_key: Option<PathBuf>,
-    teacher_key: Option<PathBuf>,
-    dean_key: Option<PathBuf>,
     #[serde(default)]
     peers: Vec<String>,
-    admin_password: Option<String>,
     public_url: Option<String>,
+    #[serde(default)]
+    remote_cabinets: bool,
+    #[serde(default, rename = "cabinet")]
+    cabinets: Vec<CabinetConfig>,
+}
+
+/// Кабинет сотрудника: свой вход, свой пароль и свой ключ для подписи.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CabinetConfig {
+    /// Имя для входа: `teacher`, `dean`, `rector`…
+    pub login: String,
+    pub password: String,
+    pub key: PathBuf,
 }
 
 fn default_bind() -> String {
@@ -340,16 +418,13 @@ pub struct NodeConfig {
     pub shop: PathBuf,
     /// Ключ валидатора. Без него узел хранит цепочку, но блоки не собирает.
     pub validator_key: Option<PathBuf>,
-    /// Ключ преподавателя. Нужен для панели: узел подписывает им
-    /// регистрации, посещения и оценки.
-    pub teacher_key: Option<PathBuf>,
-    /// Ключ учебной части деканата: вторая подпись под исправлениями оценок
-    /// и переносами на новый телефон. В демо лежит на том же узле, что и панель.
-    pub dean_key: Option<PathBuf>,
     pub peers: Vec<String>,
-    pub admin_password: Option<String>,
     /// Внешний HTTPS-адрес (туннель). Из него собираются ссылки в QR-кодах.
     pub public_url: Option<String>,
+    /// Пускать в кабинеты через туннель. По умолчанию — только с этого
+    /// компьютера: туннель виден всему интернету.
+    pub remote_cabinets: bool,
+    pub cabinets: Vec<CabinetConfig>,
 }
 
 impl NodeConfig {
@@ -361,8 +436,10 @@ impl NodeConfig {
             toml::from_str(text).with_context(|| format!("{} заполнен неверно", path.display()))?;
         let base = path.parent().unwrap_or(Path::new(""));
         let resolve = |p: PathBuf| if p.is_absolute() { p } else { base.join(p) };
-        if raw.teacher_key.is_some() && raw.admin_password.as_deref().unwrap_or("").is_empty() {
-            bail!("{}: для панели преподавателя нужен admin_password", path.display());
+        for c in &raw.cabinets {
+            if !is_valid_id(&c.login) || c.password.is_empty() {
+                bail!("{}: у кабинета «{}» нужны login (a-z, 0-9) и password", path.display(), c.login);
+            }
         }
         Ok(NodeConfig {
             port: raw.port,
@@ -371,11 +448,14 @@ impl NodeConfig {
             genesis: resolve(raw.genesis),
             shop: resolve(raw.shop),
             validator_key: raw.validator_key.map(resolve),
-            teacher_key: raw.teacher_key.map(resolve),
-            dean_key: raw.dean_key.map(resolve),
             peers: raw.peers,
-            admin_password: raw.admin_password,
             public_url: raw.public_url.map(|u| u.trim_end_matches('/').to_owned()),
+            remote_cabinets: raw.remote_cabinets,
+            cabinets: raw
+                .cabinets
+                .into_iter()
+                .map(|c| CabinetConfig { key: resolve(c.key), ..c })
+                .collect(),
         })
     }
 }

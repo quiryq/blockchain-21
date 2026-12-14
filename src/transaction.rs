@@ -1,13 +1,14 @@
 //! Транзакции UniCoin и их подпись.
 //!
-//! Типов четыре: `RegisterStudent`, `Attendance`, `Grade` (подписывает
-//! преподаватель) и `Purchase` (подписывает студент). Типа `Transfer` нет
-//! сознательно: монеты нельзя передать другому студенту, только заработать
-//! и потратить в магазине.
+//! Учёба: регистрация, посещения, оценки и исправления, задания. Деньги:
+//! выпуск, погашение, переводы, покупки, парковка. Смарт-контракты:
+//! развернуть, пополнить кассу, открыть дело, выполнить действие.
 //!
 //! Подписываемые данные — не JSON, а строка фиксированного формата
 //! (см. [`Transaction::signing_bytes`]). Так браузер телефона и узел на Rust
 //! гарантированно подписывают и проверяют одни и те же байты.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -72,7 +73,7 @@ pub struct AttendanceEntry {
 pub enum TxPayload {
     /// Студент с этим ключом появляется в системе. Имя в цепочку не пишется.
     RegisterStudent { student: String },
-    /// Закрытая пара: +2 монеты каждому из списка.
+    /// Закрытая пара: каждому из списка — плата за два балла.
     Attendance {
         lesson_id: String,
         subject: String,
@@ -80,17 +81,17 @@ pub enum TxPayload {
         date: String,
         entries: Vec<AttendanceEntry>,
     },
-    /// Оценка за часть семестра: +баллы монет.
+    /// Оценка за часть семестра: баллы × цена балла.
     Grade {
         student: String,
         subject: String,
         part: SemesterPart,
         points: u32,
     },
-    /// Покупка в магазине: монеты сжигаются. `nonce` — номер покупки
+    /// Покупка в магазине: деньги уходят на счёт магазина. `nonce` — номер покупки
     /// студента (прошлый + 1), защищает от повторной отправки.
     Purchase { item: String, price: u64, nonce: u64 },
-    /// Оплата парковки: −часы × тариф монет. Нумерация общая с покупками.
+    /// Оплата парковки: часы × тариф. Нумерация общая с покупками.
     /// Госномер в цепочку не пишется: это персональные данные, их хранит
     /// узел, принявший оплату.
     Parking { hours: u32, price: u64, nonce: u64 },
@@ -101,7 +102,7 @@ pub enum TxPayload {
     ProfileAnchor { student: String, profile_hash: String, version: u64 },
     /// Исправление уже поставленной оценки. Две подписи: преподаватель
     /// предмета подписывает само исправление ([`correction_message`]),
-    /// учебная часть деканата подписывает транзакцию целиком.
+    /// офис регистратора подписывает транзакцию целиком.
     /// `revision` — номер исправления этой оценки (прошлый + 1).
     GradeCorrection {
         student: String,
@@ -126,8 +127,54 @@ pub enum TxPayload {
     Submission { assignment: String, file_hash: String },
     /// Перенос студента на новый ключ (новый телефон): баланс, оценки
     /// и бейджи переходят на `new`, ключ `old` отключается.
-    /// Подписывает преподаватель или учебная часть.
+    /// Подписывает преподаватель или офис регистратора.
     MigrateStudent { old: String, new: String },
+
+    // ---------- цифровой тенге ----------
+    /// Выпуск тенге на счёт университета. Подписывает эмитент.
+    /// `serial` — номер выпуска (прошлый + 1), `basis` — основание.
+    Issue { amount: u64, serial: u64, basis: String },
+    /// Погашение: цифровые тенге уходят из оборота в обмен на обычные.
+    /// Своим счётом распоряжается владелец, счётом организации — её роль.
+    Redeem { account: String, amount: u64, nonce: u64 },
+    /// Перевод другому человеку. Маркированные тенге перевести нельзя.
+    Transfer { to: String, amount: u64, nonce: u64 },
+    /// Сотрудник университета: на этот ключ придёт зарплата.
+    /// Имя в цепочку не пишется. Подписывает бухгалтерия.
+    RegisterEmployee { employee: String },
+
+    // ---------- смарт-контракты ----------
+    /// Новый контракт или новая версия существующего. Подписывает ректорат.
+    DeployContract { id: String, code: String, params: Args, nonce: u64 },
+    /// Ректорат кладёт деньги университета в кассу контракта
+    /// (например, в стипендиальный фонд).
+    FundContract { contract: String, amount: u64, nonce: u64 },
+    /// Новое дело: заявка, ведомость, меморандум, выборы.
+    OpenCase { contract: String, args: Args, nonce: u64 },
+    /// Действие в деле: `action` вызывает функцию контракта `do_<action>`.
+    CallCase { case: String, action: String, args: Args, nonce: u64 },
+    /// Наступил срок в деле. Подписывает валидатор: блокчейн сам не
+    /// просыпается, кто-то должен сообщить ему, что время пришло.
+    RunDeadline { case: String, deadline: u64 },
+}
+
+/// Аргументы вызова контракта. Всегда строки: так телефон и узел
+/// одинаково считают их хеш.
+pub type Args = BTreeMap<String, String>;
+
+/// SHA-256 аргументов: `<длина>:<ключ>=<длина>:<значение>;` по порядку ключей.
+/// Длины (в байтах UTF-8) не дают подделать одну запись под другую.
+pub fn args_hash(args: &Args) -> String {
+    let mut text = String::new();
+    for (k, v) in args {
+        text.push_str(&format!("{}:{k}={}:{v};", k.len(), v.len()));
+    }
+    text_hash(&text)
+}
+
+/// Номер дела: первые 12 символов id транзакции, которая его открыла.
+pub fn case_id(tx_id: &str) -> String {
+    format!("c-{}", &tx_id[..12])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +266,29 @@ impl Transaction {
             } => format!("unicoin|assignment|{id}|{subject}|{}|{deadline}|{signer}", text_hash(title)),
             TxPayload::Submission { assignment, file_hash } => submission_message(assignment, file_hash, signer),
             TxPayload::MigrateStudent { old, new } => format!("unicoin|migrate|{old}|{new}|{signer}"),
+            TxPayload::Issue { amount, serial, basis } => {
+                format!("unicoin|issue|{amount}|{serial}|{}|{signer}", text_hash(basis))
+            }
+            TxPayload::Redeem { account, amount, nonce } => {
+                format!("unicoin|redeem|{account}|{amount}|{nonce}|{signer}")
+            }
+            TxPayload::Transfer { to, amount, nonce } => format!("unicoin|transfer|{to}|{amount}|{nonce}|{signer}"),
+            TxPayload::RegisterEmployee { employee } => format!("unicoin|employee|{employee}|{signer}"),
+            TxPayload::DeployContract { id, code, params, nonce } => format!(
+                "unicoin|deploy|{id}|{}|{}|{nonce}|{signer}",
+                text_hash(code),
+                args_hash(params)
+            ),
+            TxPayload::FundContract { contract, amount, nonce } => {
+                format!("unicoin|fund|{contract}|{amount}|{nonce}|{signer}")
+            }
+            TxPayload::OpenCase { contract, args, nonce } => {
+                format!("unicoin|open|{contract}|{}|{nonce}|{signer}", args_hash(args))
+            }
+            TxPayload::CallCase { case, action, args, nonce } => {
+                format!("unicoin|call|{case}|{action}|{}|{nonce}|{signer}", args_hash(args))
+            }
+            TxPayload::RunDeadline { case, deadline } => format!("unicoin|deadline|{case}|{deadline}|{signer}"),
         };
         s.into_bytes()
     }
@@ -250,6 +320,30 @@ impl Transaction {
             TxPayload::Assignment { .. } => "Assignment",
             TxPayload::Submission { .. } => "Submission",
             TxPayload::MigrateStudent { .. } => "MigrateStudent",
+            TxPayload::Issue { .. } => "Issue",
+            TxPayload::Redeem { .. } => "Redeem",
+            TxPayload::Transfer { .. } => "Transfer",
+            TxPayload::RegisterEmployee { .. } => "RegisterEmployee",
+            TxPayload::DeployContract { .. } => "DeployContract",
+            TxPayload::FundContract { .. } => "FundContract",
+            TxPayload::OpenCase { .. } => "OpenCase",
+            TxPayload::CallCase { .. } => "CallCase",
+            TxPayload::RunDeadline { .. } => "RunDeadline",
+        }
+    }
+
+    /// Порядковый номер операции подписавшего — защита от повтора.
+    pub fn nonce(&self) -> Option<u64> {
+        match &self.payload {
+            TxPayload::Purchase { nonce, .. }
+            | TxPayload::Parking { nonce, .. }
+            | TxPayload::Redeem { nonce, .. }
+            | TxPayload::Transfer { nonce, .. }
+            | TxPayload::DeployContract { nonce, .. }
+            | TxPayload::FundContract { nonce, .. }
+            | TxPayload::OpenCase { nonce, .. }
+            | TxPayload::CallCase { nonce, .. } => Some(*nonce),
+            _ => None,
         }
     }
 }

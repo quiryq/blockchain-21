@@ -15,6 +15,8 @@ pub fn routes() -> Router<Arc<Node>> {
     Router::new()
         .route("/", get(student_page))
         .route("/checkin", get(student_page))
+        .route("/admin", get(admin_page))
+        .route("/partner", get(partner_page))
         .route("/explorer", get(explorer_page))
         .route("/selftest", get(selftest_page))
         .route("/verify", get(verify_page))
@@ -44,7 +46,7 @@ async fn student_page() -> Html<&'static str> {
     Html(include_str!("../../web/student.html"))
 }
 
-pub async fn admin_page() -> Html<&'static str> {
+async fn admin_page() -> Html<&'static str> {
     Html(include_str!("../../web/admin.html"))
 }
 
@@ -54,6 +56,10 @@ async fn explorer_page() -> Html<&'static str> {
 
 async fn selftest_page() -> Html<&'static str> {
     Html(include_str!("../../web/selftest.html"))
+}
+
+async fn partner_page() -> Html<&'static str> {
+    Html(include_str!("../../web/partner.html"))
 }
 
 async fn verify_page() -> Html<&'static str> {
@@ -77,6 +83,9 @@ async fn asset(Path(file): Path<String>) -> Response {
         "student.js" => (include_str!("../../web/student.js"), "text/javascript; charset=utf-8"),
         "admin.js" => (include_str!("../../web/admin.js"), "text/javascript; charset=utf-8"),
         "explorer.js" => (include_str!("../../web/explorer.js"), "text/javascript; charset=utf-8"),
+        "cases.js" => (include_str!("../../web/cases.js"), "text/javascript; charset=utf-8"),
+        "ballot.js" => (include_str!("../../web/ballot.js"), "text/javascript; charset=utf-8"),
+        "cabinet.js" => (include_str!("../../web/cabinet.js"), "text/javascript; charset=utf-8"),
         "stats.js" => (include_str!("../../web/stats.js"), "text/javascript; charset=utf-8"),
         _ => return (StatusCode::NOT_FOUND, "нет такого файла").into_response(),
     };

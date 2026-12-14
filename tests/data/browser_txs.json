@@ -1,0 +1,73 @@
+{
+ "txs": [
+  {
+   "payload": {
+    "type": "Transfer",
+    "to": "abababababababababababababababababababababababababababababababab",
+    "amount": 1500,
+    "nonce": 1
+   },
+   "signer": "85dcc32a8430c1a8f7bfc904b577cda3b02229c5843494a3002f46280498ef7f",
+   "signature": "2cfda2701f75f06c3322ade46b8198ffd8b3576fd358f012cbbc07c3ae74e0460b9cdb9d3fa1f262a58f7e234aa774bc7bcdcd1ae60967e1c58c7af303e88b0a"
+  },
+  {
+   "payload": {
+    "type": "Redeem",
+    "account": "85dcc32a8430c1a8f7bfc904b577cda3b02229c5843494a3002f46280498ef7f",
+    "amount": 1000,
+    "nonce": 2
+   },
+   "signer": "85dcc32a8430c1a8f7bfc904b577cda3b02229c5843494a3002f46280498ef7f",
+   "signature": "d5c59fafbb4277a14ad12050b81100b7e2f4b1f14c052afbdf341ba59f809a6316d2f1a4c2727bb89c1337a6c7feb0cf42ef00abac2e88a86e8fc6ca9525f209"
+  },
+  {
+   "payload": {
+    "type": "OpenCase",
+    "contract": "spravka",
+    "args": {
+     "kind": "voenkomat",
+     "region": "Алматы: «центр»; 1=2",
+     "lang": "kk",
+     "private_hash": "c3c23a613bf270b68f16d235be8c583c87d6dfc5b2cab47559fd99af2b9cbd89"
+    },
+    "nonce": 3
+   },
+   "signer": "85dcc32a8430c1a8f7bfc904b577cda3b02229c5843494a3002f46280498ef7f",
+   "signature": "a91b7d9d5fe8e8a170c014273095b56d443809103bd983e6f08ebe00ae7ba010de6109bb21c0ca6fa37876cafbe12895f91aa47012fa2be9c2236b7e732bfb07"
+  },
+  {
+   "payload": {
+    "type": "CallCase",
+    "case": "c-0123456789ab",
+    "action": "vote",
+    "args": {
+     "credential": "ff",
+     "candidate": "0"
+    },
+    "nonce": 4
+   },
+   "signer": "85dcc32a8430c1a8f7bfc904b577cda3b02229c5843494a3002f46280498ef7f",
+   "signature": "5cd7110358e849d95d9210748a7dfb135eccb057fafb237a3b7f667d57663d697e65f6bab660d2439eb26d0120993a62a833ebd6cb93c541fd56b63db7c1c90d"
+  },
+  {
+   "payload": {
+    "type": "OpenCase",
+    "contract": "scholarship",
+    "args": {},
+    "nonce": 5
+   },
+   "signer": "85dcc32a8430c1a8f7bfc904b577cda3b02229c5843494a3002f46280498ef7f",
+   "signature": "f47ab096b0ce6ab5cde323409ec567e431c8db4495cf34de1a6e10eb4257dc360836b58f5f2941dc14d5de2461dd3191e3480b2d456320b6e0b80d34d12da405"
+  }
+ ],
+ "sealed": {
+  "sealed": {
+   "salt": "6517b6ff48db97d7f44566036157f1a2",
+   "fields": {
+    "note": "Нужна к пятнице 📄",
+    "city": "Шымкент"
+   }
+  },
+  "hash": "c3c23a613bf270b68f16d235be8c583c87d6dfc5b2cab47559fd99af2b9cbd89"
+ }
+}

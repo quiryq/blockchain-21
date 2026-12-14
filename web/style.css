@@ -65,7 +65,7 @@ main.narrow { max-width: 560px; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .spacer { flex: 1; }
 label { display: block; margin: 10px 0 4px; font-size: 14px; color: var(--muted); }
-input, select {
+input, select, textarea {
   font: inherit; color: var(--text); background: var(--bg);
   border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; width: 100%;
 }
@@ -173,6 +173,63 @@ details table { margin-top: 6px; }
 .badge-card .icon { font-size: 26px; line-height: 1; }
 .badge-card.off { opacity: .45; filter: grayscale(1); }
 .badge-card .title { font-weight: 600; font-size: 14px; margin-top: 4px; }
+
+/* ---------- счёт, запросы, дела, выборы ---------- */
+h3 { font-size: 15px; margin: 16px 0 8px; }
+button.active-cabinet { border-color: var(--accent); }
+nav.phone-tabs { margin: 0 -16px 16px; padding: 0 4px; gap: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+nav.phone-tabs button { padding: 12px 6px; white-space: nowrap; flex: 1 0 auto; font-size: 15px; }
+.purse { margin-top: 10px; }
+.purse > div { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; }
+.money-form { border-top: 1px solid var(--line); margin-top: 14px; }
+.money-form button[type=submit] { margin-top: 12px; }
+.request-grid { display: grid; gap: 8px; }
+.request {
+  display: flex; gap: 12px; align-items: center; text-align: left; width: 100%; padding: 12px;
+  background: transparent; color: var(--text); border: 1px solid var(--line); border-radius: 10px; font-weight: 400;
+}
+.request:hover { border-color: var(--accent); }
+.request span span { display: block; }
+.case-icon { font-size: 24px; line-height: 1; }
+.case { padding: 14px 0; border-bottom: 1px solid var(--line); display: grid; gap: 6px; }
+.case:last-child { border-bottom: 0; padding-bottom: 0; }
+.case:first-child { padding-top: 0; }
+.case.waiting { border-left: 4px solid var(--accent); padding-left: 12px; }
+.steps { display: flex; gap: 6px; flex-wrap: wrap; }
+.steps .badge { white-space: normal; }
+.case-actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; margin-top: 4px; }
+.case-action { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+.case-action .field { min-width: 180px; }
+.case-action label { margin-top: 0; }
+.log-item { padding: 6px 0; border-top: 1px dashed var(--line); }
+.payslip summary { display: flex; cursor: pointer; padding: 8px 0; }
+.candidate { display: flex; gap: 10px; align-items: center; padding: 12px; margin: 8px 0; border: 1px solid var(--line); border-radius: 10px; color: var(--text); font-size: 16px; }
+.candidate input { width: auto; }
+.vote-row { margin: 10px 0; }
+.vote-bar { height: 10px; border-radius: 99px; background: var(--bg); border: 1px solid var(--line); overflow: hidden; margin-top: 4px; }
+.vote-bar span { display: block; height: 100%; background: var(--accent); }
+.cabinets { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+.cabinet { display: grid; gap: 4px; text-align: left; padding: 16px; background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: var(--radius); font-weight: 400; }
+.cabinet:hover { border-color: var(--accent); }
+pre.code {
+  margin: 0; padding: 14px; overflow-x: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+  font: 13px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; tab-size: 4;
+}
+pre.code .c { color: var(--muted); }
+pre.code .s { color: var(--ok); }
+pre.code .k { color: var(--v1); font-weight: 600; }
+textarea.code { font: 13px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre; overflow-x: auto; }
+.supply td:last-child { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sheet { position: relative; overflow: hidden; }
+.sheet::before {
+  content: 'УЧЕБНЫЙ ОБРАЗЕЦ'; position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none;
+  font-size: min(8.5vw, 46px); font-weight: 800; letter-spacing: 3px; color: var(--err); opacity: .13; transform: rotate(-24deg); white-space: nowrap;
+}
+@media print {
+  header.top, .no-print, nav.tabs { display: none !important; }
+  body { background: #fff; color: #000; }
+  .card { border: 0; padding: 0; }
+}
 
 .toast {
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 10;

@@ -3,36 +3,166 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>UniCoin · панель преподавателя</title>
+  <title>UniCoin · кабинеты</title>
+  <link rel="icon" href="/static/icon-192.png">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
   <header class="top">
-    <h1>UniCoin · панель преподавателя</h1>
+    <h1 id="cabinet-title">UniCoin · кабинеты</h1>
     <span class="sub" id="node-name"></span>
+    <span class="spacer"></span>
+    <a href="/admin" target="_blank" id="other-cabinet" class="small hidden">Другой кабинет</a>
   </header>
-  <nav class="tabs">
-    <button data-tab="students">Студенты</button>
+  <nav class="tabs hidden" id="tabs">
+    <button data-tab="inbox">Входящие <span class="badge ok hidden" id="inbox-count"></span></button>
     <button data-tab="lesson">Пара</button>
     <button data-tab="grades">Оценки</button>
     <button data-tab="assignments">Задания</button>
+    <button data-tab="students">Студенты</button>
+    <button data-tab="corrections">Исправления</button>
+    <button data-tab="payroll">Зарплата</button>
+    <button data-tab="employees">Сотрудники</button>
+    <button data-tab="memos">Меморандумы и приказы</button>
+    <button data-tab="elections">Выборы</button>
     <button data-tab="orders">Заказы</button>
     <button data-tab="parking">Парковка</button>
-    <button data-tab="dean">Деканат</button>
+    <button data-tab="money">Деньги</button>
+    <button data-tab="contracts">Контракты</button>
     <button data-tab="stats">Статистика</button>
     <button data-tab="explorer">Обозреватель</button>
   </nav>
 
-  <main>
+  <main id="login">
+    <div class="card">
+      <h2>Выберите кабинет</h2>
+      <p class="muted small">У каждого кабинета свой пароль и свой ключ: всё, что здесь сделано, подписывает именно он. Соседние вкладки браузера могут работать в разных кабинетах.</p>
+      <div id="login-blocked" class="notice warn hidden"></div>
+      <div class="cabinets" id="cabinets"></div>
+    </div>
+    <form class="card hidden" id="login-form">
+      <h2 id="login-title"></h2>
+      <label for="login-password">Пароль</label>
+      <input id="login-password" type="password" autocomplete="current-password" style="max-width:320px" required>
+      <p></p>
+      <button type="submit">Войти</button>
+    </form>
+  </main>
+
+  <main class="hidden" id="workspace">
+    <!-- Входящие: дела, которые ждут этот кабинет -->
+    <section data-tab="inbox">
+      <div class="card">
+        <h2>Ждут вашей подписи</h2>
+        <div id="inbox"></div>
+      </div>
+      <div class="card">
+        <h2>Остальные дела</h2>
+        <p class="small muted">Дела с вашим участием: уже подписанные, ждущие других отделов и закрытые.</p>
+        <div id="inbox-rest"></div>
+      </div>
+    </section>
+
+    <!-- Зарплата -->
+    <section data-tab="payroll">
+      <div class="card">
+        <h2>Новая ведомость</h2>
+        <p class="muted small">Вы готовите ведомость, ректорат подписывает её в своём кабинете — и контракт сам удерживает налоги и раздаёт деньги. Имена в блокчейн не попадают, только ключи и суммы.</p>
+        <form id="payroll-form"></form>
+      </div>
+      <div class="card"><h2>Ведомости</h2><div id="payrolls"></div></div>
+    </section>
+
+    <!-- Сотрудники -->
+    <section data-tab="employees">
+      <div class="card">
+        <div class="row" style="align-items:flex-start">
+          <div class="reg-qr" data-register-qr></div>
+          <div class="spacer">
+            <h2>Новый сотрудник</h2>
+            <p class="muted small">Сотрудник сканирует QR, выбирает «Сотрудник университета» и указывает имя и должность. После оформления зарплата приходит на ключ в его телефоне. Владельцев кабинетов можно оформить сразу: их зарплата видна в кабинете на вкладке «Деньги».</p>
+            <div class="mono" data-register-url></div>
+          </div>
+        </div>
+      </div>
+      <div class="card"><h2>Сотрудники</h2><div class="table-wrap"><table id="employees"></table></div></div>
+    </section>
+
+    <!-- Меморандумы и приказы -->
+    <section data-tab="memos">
+      <div class="card">
+        <h2>Подписать документ</h2>
+        <p class="muted small">В блокчейн уходит отпечаток файла (SHA-256), а не сам файл. Меморандум действует после подписи партнёра, приказ — сразу.</p>
+        <form id="memo-form"></form>
+      </div>
+      <div class="card"><h2>Документы</h2><div id="memos"></div></div>
+    </section>
+
+    <!-- Выборы -->
+    <section data-tab="elections">
+      <div class="card">
+        <h2>Назначить выборы</h2>
+        <p class="muted small">Узел создаст отдельный ключ комиссии для этих выборов и будет сам подписывать бюллетени вслепую: видно, кто получил бюллетень, но не видно, за кого он проголосует.</p>
+        <form id="election-form"></form>
+      </div>
+      <div id="elections"></div>
+    </section>
+
+    <!-- Деньги -->
+    <section data-tab="money">
+      <div class="card hidden" id="issue-card">
+        <h2>Выпуск цифровых тенге</h2>
+        <p class="muted small">Модель эмитента: на счёт поступили обычные тенге — университет получает столько же цифровых. Здесь это учебная роль, к настоящему Нацбанку она отношения не имеет.</p>
+        <form class="row" id="issue-form" style="align-items:flex-end">
+          <div style="width:200px"><label for="issue-amount">Сумма, ₸</label><input id="issue-amount" type="number" min="1" step="1" value="1000000" required></div>
+          <div style="flex:1; min-width:220px"><label for="issue-basis">Основание</label><input id="issue-basis" maxlength="200" placeholder="Платёжное поручение №…" required></div>
+          <button type="submit">Выпустить</button>
+        </form>
+      </div>
+      <div class="card hidden" id="fund-card">
+        <h2>Пополнить кассу контракта</h2>
+        <p class="muted small">Из кассы контракт платит сам по своим правилам. Стипендиальный фонд — это касса контракта «Стипендия».</p>
+        <form class="row" id="fund-form" style="align-items:flex-end">
+          <div style="width:240px"><label for="fund-contract">Контракт</label><select id="fund-contract"></select></div>
+          <div style="width:200px"><label for="fund-amount">Сумма, ₸</label><input id="fund-amount" type="number" min="1" step="1" value="500000" required></div>
+          <button type="submit">Перевести в кассу</button>
+        </form>
+      </div>
+      <div class="card hidden" id="debts-card"><h2>Ждут пополнения фонда</h2><div class="table-wrap"><table id="debts"></table></div></div>
+      <div id="accounts"></div>
+      <div class="card"><h2>Где лежат все деньги</h2><div id="supply"></div></div>
+    </section>
+
+    <!-- Контракты -->
+    <section data-tab="contracts">
+      <div class="card">
+        <div class="row"><h2 class="spacer" style="margin:0">Смарт-контракты</h2>
+          <button class="secondary small" id="deploy-standard">Развернуть стандартные</button>
+          <button class="secondary small" id="contract-new">Новый контракт</button></div>
+        <p class="muted small">Код лежит в блокчейне, каждый узел выполняет его сам. Новая версия действует для новых дел, открытые дела живут по своей.</p>
+        <div class="table-wrap"><table id="contracts"></table></div>
+      </div>
+      <form class="card hidden" id="contract-editor">
+        <div class="row"><h2 class="spacer" style="margin:0" id="contract-title"></h2><button type="button" class="small secondary" id="contract-close">Закрыть</button></div>
+        <label for="contract-id">Идентификатор</label>
+        <input id="contract-id" pattern="[a-z0-9_\-]{1,40}" style="max-width:260px" required>
+        <div id="contract-params"></div>
+        <label for="contract-code">Код на Rhai</label>
+        <textarea id="contract-code" class="code" rows="26" spellcheck="false" required></textarea>
+        <p></p>
+        <button type="submit" id="contract-deploy">Подписать и развернуть</button>
+      </form>
+    </section>
+
     <!-- Студенты -->
     <section data-tab="students">
       <div class="card">
         <div class="row" style="align-items:flex-start">
-          <div class="reg-qr" id="reg-qr"></div>
+          <div class="reg-qr" data-register-qr></div>
           <div class="spacer">
             <h2>Регистрация студентов</h2>
             <p class="muted small">Студент сканирует QR, вводит имя и номер студенческого. Заявка появится ниже — подтвердите её, и в блокчейн уйдёт транзакция <span class="mono">RegisterStudent</span> с публичным ключом студента.</p>
-            <div class="mono" id="reg-url"></div>
+            <div class="mono" data-register-url></div>
           </div>
         </div>
       </div>
@@ -69,7 +199,7 @@
           </select>
           <button id="lesson-start-btn">Начать пару</button>
           <span class="spacer"></span>
-          <a href="/api/admin/export/attendance.csv" download><button class="secondary small" type="button">Экспорт посещаемости (CSV)</button></a>
+          <a href="/api/admin/export/attendance.csv" data-export download><button class="secondary small" type="button">Экспорт посещаемости (CSV)</button></a>
         </div>
         <p class="small muted" id="my-subjects"></p>
         <div id="open-lessons"></div>
@@ -108,9 +238,9 @@
         <div class="row">
           <h2 class="spacer" style="margin:0">Оценки</h2>
           <select id="grades-subject" style="max-width:320px"></select>
-          <a href="/api/admin/export/grades.csv" download><button class="secondary small" type="button">Экспорт оценок (CSV)</button></a>
+          <a href="/api/admin/export/grades.csv" data-export download><button class="secondary small" type="button">Экспорт оценок (CSV)</button></a>
         </div>
-        <p class="muted small">Один балл = одна монета. Атт 1 и Атт 2 — 0–30, финал — 0–40. Оценку ставят один раз; исправить её можно кнопкой «Исправить» — исправление попадёт в блокчейн, только когда его одобрит учебная часть деканата.</p>
+        <p class="muted small" id="grades-note"></p>
         <div class="table-wrap"><table id="grades"></table></div>
       </div>
     </section>
@@ -147,11 +277,11 @@
       <div id="assignments"></div>
     </section>
 
-    <!-- Деканат -->
-    <section data-tab="dean">
+    <!-- Исправления оценок -->
+    <section data-tab="corrections">
       <div class="card">
-        <h2>Исправления оценок — ждут одобрения</h2>
-        <p class="muted small" id="dean-note"></p>
+        <h2>Ждут второй подписи</h2>
+        <p class="muted small">Исправление предлагает и подписывает преподаватель, вторую подпись ставит офис регистратора. Без обеих подписей сеть его не примет. Если студент не согласен с оценкой сам — для этого есть контракт «Апелляция».</p>
         <div class="table-wrap"><table id="correction-requests"></table></div>
       </div>
       <div class="card">
@@ -177,7 +307,7 @@
       </div>
       <div class="card">
         <h2>Оплаты парковки</h2>
-        <p class="muted small">Студенты платят монетами с телефона. Госномера хранятся только на этом узле, в блокчейне — факт оплаты и сумма.</p>
+        <p class="muted small">Студенты и сотрудники платят с телефона, деньги приходят на счёт парковки. Госномера хранятся только на этом узле, в блокчейне — факт оплаты и сумма.</p>
         <div class="table-wrap"><table id="parking"></table></div>
       </div>
     </section>

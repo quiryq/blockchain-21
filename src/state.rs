@@ -1,12 +1,16 @@
 //! Состояние системы. Нигде не хранится, а строится проходом по цепочке:
-//! зарегистрированные студенты, балансы, оценки и их исправления, посещения,
-//! задания и сдачи, заказы, оплаты парковки, хеши профилей и бейджи.
+//! зарегистрированные студенты и сотрудники, счета в тенге, оценки и их
+//! исправления, посещения, задания и сдачи, заказы, оплаты парковки, хеши
+//! профилей, бейджи, смарт-контракты, дела и выданные документы.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::config::ChainConfig;
+use crate::contract::{Case, Contract, Document};
+use crate::money::{Ledger, PARKING, Purse, SHOP, UNIVERSITY};
 use crate::time::parse_date;
-use crate::transaction::{Mark, SemesterPart, Transaction, TxPayload};
+use crate::transaction::{Mark, SemesterPart, Transaction, TxPayload, case_id};
+use crate::validation::TxError;
 use crate::{ATTENDANCE_REWARD, STREAK_BONUS, STREAK_LENGTH};
 
 /// Где транзакция попала в цепочку. `None` — ещё ждёт в очереди.
@@ -18,6 +22,16 @@ pub struct Location {
 
 #[derive(Debug, Clone, Default)]
 pub struct State {
+    /// Время, по которому живут контракты: время блока, а для очереди —
+    /// текущее время узла.
+    pub now: u64,
+    pub ledger: Ledger,
+    /// Номер последней операции каждого ключа (покупки, переводы, вызовы).
+    pub nonces: BTreeMap<String, u64>,
+    pub employees: BTreeSet<String>,
+    pub contracts: BTreeMap<String, Contract>,
+    pub cases: BTreeMap<String, Case>,
+    pub documents: BTreeMap<String, Document>,
     pub students: BTreeMap<String, StudentState>,
     /// `lesson_id` всех закрытых пар: каждая пара записывается один раз.
     pub lessons: HashSet<String>,
@@ -35,15 +49,10 @@ pub struct State {
 
 #[derive(Debug, Clone, Default)]
 pub struct StudentState {
-    /// Все начисления − все траты.
-    pub balance: u64,
-    /// `nonce` последней траты (покупки или парковки).
-    pub nonce: u64,
     pub grades: BTreeMap<(String, SemesterPart), u32>,
     /// Сколько раз исправляли оценку (предмет, часть семестра).
     pub corrections: BTreeMap<(String, SemesterPart), u32>,
     pub visits: Vec<Visit>,
-    pub history: Vec<HistoryEntry>,
     /// Предмет → сколько пар подряд студент посетил без пропусков.
     pub streaks: BTreeMap<String, u32>,
     pub streak_bonuses: u32,
@@ -62,14 +71,6 @@ pub struct Visit {
     pub date: String,
     pub part: SemesterPart,
     pub manual: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct HistoryEntry {
-    /// Положительное — начисление, отрицательное — трата или списание.
-    pub amount: i64,
-    pub description: String,
-    pub at: Option<Location>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,13 +155,13 @@ pub const BADGES: [BadgeDef; 8] = [
     BadgeDef { id: "excellent", title: "Отличник", description: "Закрыть предмет на A (95+ баллов)" },
     BadgeDef { id: "first-purchase", title: "Первая покупка", description: "Купить что-нибудь в магазине" },
     BadgeDef { id: "on-time", title: "Вовремя", description: "Сдать задание до дедлайна" },
-    BadgeDef { id: "saver", title: "Копилка", description: "Накопить 200 монет" },
+    BadgeDef { id: "saver", title: "Копилка", description: "Накопить 4 000 ₸" },
 ];
 
 impl StudentState {
     /// Выдаёт бейджи, условия которых выполнены сейчас. Полученный бейдж
     /// остаётся навсегда, даже если условие потом перестанет выполняться.
-    fn award_badges(&mut self, at: Option<Location>) {
+    fn award_badges(&mut self, balance: u64, saver: u64, at: Option<Location>) {
         let completed: Vec<u32> = {
             let mut by_subject: BTreeMap<&String, (usize, u32)> = BTreeMap::new();
             for ((subject, _), points) in &self.grades {
@@ -182,7 +183,7 @@ impl StudentState {
             ("excellent", completed.iter().any(|t| *t >= 95)),
             ("first-purchase", self.purchases > 0),
             ("on-time", self.on_time_submissions > 0),
-            ("saver", self.balance >= 200),
+            ("saver", balance >= saver),
         ];
         for (id, ok) in earned {
             if ok {
@@ -192,7 +193,84 @@ impl StudentState {
     }
 }
 
+/// Так в истории счёта называется выпуск, записанный в `genesis.json`.
+pub const INITIAL_ISSUE: &str = "Стартовый выпуск";
+
+/// Сколько баллов нужно накопить (в тенге по курсу) для бейджа «Копилка».
+const SAVER_POINTS: u64 = 200;
+
 impl State {
+    /// Состояние до первого блока: только стартовый выпуск из `genesis.json`.
+    pub fn genesis(config: &ChainConfig) -> Self {
+        let mut state = State {
+            now: config.genesis.network_start,
+            ..State::default()
+        };
+        let initial = config.genesis.initial_issue;
+        if initial > 0 {
+            state.ledger.issued = initial;
+            state.ledger.credit(UNIVERSITY, Purse::free(initial));
+            state.ledger.note(UNIVERSITY, initial as i64, INITIAL_ISSUE, false, None);
+        }
+        state
+    }
+
+    /// Баланс счёта в тенге.
+    pub fn balance(&self, account: &str) -> u64 {
+        self.ledger.balance(account)
+    }
+
+    pub fn nonce(&self, key: &str) -> u64 {
+        self.nonces.get(key).copied().unwrap_or(0)
+    }
+
+    /// Студент или сотрудник: может держать и тратить деньги.
+    pub fn is_person(&self, key: &str) -> bool {
+        self.is_registered(key) || self.employees.contains(key)
+    }
+
+    /// Главный инвариант: все деньги в системе = выпущено − погашено.
+    pub fn money_is_conserved(&self) -> bool {
+        self.ledger.sum() + self.locked_money() == self.ledger.issued - self.ledger.redeemed
+    }
+
+    /// Меняет уже поставленную оценку. `rate` — тенге за балл (0 — без доплаты).
+    #[allow(clippy::too_many_arguments)]
+    pub fn change_grade(
+        &mut self,
+        student: &str,
+        subject: &str,
+        part: SemesterPart,
+        old: u32,
+        new: u32,
+        rate: u64,
+        reason: &str,
+        config: &ChainConfig,
+        at: Option<Location>,
+    ) {
+        let Some(s) = self.students.get_mut(student) else {
+            return;
+        };
+        s.grades.insert((subject.to_owned(), part), new);
+        *s.corrections.entry((subject.to_owned(), part)).or_default() += 1;
+        let text = format!(
+            "Исправление: {}, {} {old} → {new} ({reason})",
+            part.label(),
+            config.subject_name(subject)
+        );
+        if new >= old {
+            let up = u64::from(new - old) * rate;
+            if up > 0 {
+                self.ledger.reward(student, up, &text, at);
+            } else {
+                self.ledger.note(student, 0, text, false, at);
+            }
+        } else {
+            let down = self.ledger.claw_back(student, u64::from(old - new) * rate);
+            self.ledger.note(student, -(down as i64), text, true, at);
+        }
+    }
+
     pub fn is_registered(&self, key: &str) -> bool {
         self.students.contains_key(key)
     }
@@ -201,8 +279,10 @@ impl State {
         self.students.get(key)
     }
 
-    /// Применяет уже проверенную транзакцию.
-    pub fn apply(&mut self, tx: &Transaction, config: &ChainConfig, at: Option<Location>) {
+    /// Применяет транзакцию, прошедшую `check_tx`. Ошибку может вернуть только
+    /// смарт-контракт — тогда состояние не меняется.
+    pub fn apply(&mut self, tx: &Transaction, config: &ChainConfig, at: Option<Location>) -> Result<(), TxError> {
+        let rate = config.genesis.tenge_per_point;
         // Студенты, у которых после транзакции стоит пересчитать бейджи.
         let mut touched: Vec<String> = Vec::new();
         match &tx.payload {
@@ -227,7 +307,6 @@ impl State {
                 }
                 for entry in entries {
                     let s = self.students.entry(entry.student.clone()).or_default();
-                    s.balance += ATTENDANCE_REWARD;
                     s.visits.push(Visit {
                         lesson_id: lesson_id.clone(),
                         subject: subject.clone(),
@@ -235,21 +314,18 @@ impl State {
                         part,
                         manual: entry.mark == Mark::Manual,
                     });
-                    s.history.push(HistoryEntry {
-                        amount: ATTENDANCE_REWARD as i64,
-                        description: format!("Пара: {subject_name}, {date}"),
-                        at,
-                    });
                     let streak = s.streaks.entry(subject.clone()).or_default();
                     *streak += 1;
-                    if streak.is_multiple_of(STREAK_LENGTH) {
-                        s.balance += STREAK_BONUS;
+                    let bonus = streak.is_multiple_of(STREAK_LENGTH);
+                    if bonus {
                         s.streak_bonuses += 1;
-                        s.history.push(HistoryEntry {
-                            amount: STREAK_BONUS as i64,
-                            description: format!("Бонус: {STREAK_LENGTH} пары подряд по {subject_name}"),
-                            at,
-                        });
+                    }
+                    let student = &entry.student;
+                    self.ledger
+                        .reward(student, ATTENDANCE_REWARD * rate, &format!("Пара: {subject_name}, {date}"), at);
+                    if bonus {
+                        let text = format!("Бонус: {STREAK_LENGTH} пары подряд по {subject_name}");
+                        self.ledger.reward(student, STREAK_BONUS * rate, &text, at);
                     }
                     touched.push(entry.student.clone());
                 }
@@ -261,17 +337,13 @@ impl State {
                 points,
             } => {
                 let s = self.students.entry(student.clone()).or_default();
-                s.balance += u64::from(*points);
                 s.grades.insert((subject.clone(), *part), *points);
-                s.history.push(HistoryEntry {
-                    amount: i64::from(*points),
-                    description: format!("{}: {}", part.label(), config.subject_name(subject)),
-                    at,
-                });
+                let text = format!("{}: {}, {points} б.", part.label(), config.subject_name(subject));
+                self.ledger.reward(student, u64::from(*points) * rate, &text, at);
                 touched.push(student.clone());
             }
             TxPayload::Purchase { item, price, nonce } => {
-                self.spend(&tx.signer, *price, *nonce, format!("Покупка: {}", config.item_name(item)), at);
+                self.spend(tx, SHOP, *price, *nonce, format!("Покупка: {}", config.item_name(item)), at)?;
                 if let Some(s) = self.students.get_mut(&tx.signer) {
                     s.purchases += 1;
                 }
@@ -286,7 +358,7 @@ impl State {
                 touched.push(tx.signer.clone());
             }
             TxPayload::Parking { hours, price, nonce } => {
-                self.spend(&tx.signer, *price, *nonce, format!("Парковка: {hours} ч"), at);
+                self.spend(tx, PARKING, *price, *nonce, format!("Парковка: {hours} ч"), at)?;
                 self.parkings.push(ParkingPayment {
                     id: tx.id(),
                     student: tx.signer.clone(),
@@ -317,29 +389,7 @@ impl State {
                 teacher,
                 ..
             } => {
-                let s = self.students.entry(student.clone()).or_default();
-                s.grades.insert((subject.clone(), *part), *new_points);
-                *s.corrections.entry((subject.clone(), *part)).or_default() += 1;
-                // Повышение — доначисление, понижение — списание, но не ниже нуля:
-                // уже потраченные монеты не возвращаются.
-                let delta = if new_points >= old_points {
-                    let up = u64::from(new_points - old_points);
-                    s.balance += up;
-                    up as i64
-                } else {
-                    let down = u64::from(old_points - new_points).min(s.balance);
-                    s.balance -= down;
-                    -(down as i64)
-                };
-                s.history.push(HistoryEntry {
-                    amount: delta,
-                    description: format!(
-                        "Исправление: {}, {} {old_points} → {new_points} ({reason})",
-                        part.label(),
-                        config.subject_name(subject)
-                    ),
-                    at,
-                });
+                self.change_grade(student, subject, *part, *old_points, *new_points, rate, reason, config, at);
                 self.corrections.push(CorrectionInfo {
                     id: tx.id(),
                     student: student.clone(),
@@ -390,13 +440,15 @@ impl State {
                 touched.push(tx.signer.clone());
             }
             TxPayload::MigrateStudent { old, new } => {
-                let mut s = self.students.remove(old).unwrap_or_default();
-                s.history.push(HistoryEntry {
-                    amount: 0,
-                    description: "Перенос на новый телефон: баланс, оценки и бейджи сохранены".into(),
-                    at,
-                });
+                let s = self.students.remove(old).unwrap_or_default();
                 self.students.insert(new.clone(), s);
+                self.ledger.migrate(old, new);
+                self.ledger
+                    .note(new, 0, "Перенос на новый телефон: счёт, оценки и бейджи сохранены", false, at);
+                if let Some(nonce) = self.nonces.remove(old) {
+                    self.nonces.insert(new.clone(), nonce);
+                }
+                self.migrate_cases(old, new);
                 self.migrations.insert(old.clone(), new.clone());
                 // История заказов, парковок и сдач переходит к новому ключу.
                 for o in self.orders.iter_mut().filter(|o| o.student == *old) {
@@ -412,22 +464,80 @@ impl State {
                     c.student = new.clone();
                 }
             }
+            TxPayload::Issue { amount, basis, .. } => self.ledger.issue(*amount, basis, at),
+            TxPayload::Redeem { account, amount, nonce } => {
+                self.ledger.withdraw(account, *amount, false).map_err(TxError::Money)?;
+                self.ledger.redeemed += amount;
+                self.ledger
+                    .note(account, -(*amount as i64), "Погашение: вывод в обычные тенге", false, at);
+                self.nonces.insert(tx.signer.clone(), *nonce);
+            }
+            TxPayload::Transfer { to, amount, nonce } => {
+                self.ledger.pay(&tx.signer, to, *amount, false).map_err(TxError::Money)?;
+                self.ledger.note(&tx.signer, -(*amount as i64), "Перевод", false, at);
+                self.ledger.note(to, *amount as i64, "Перевод получен", false, at);
+                self.nonces.insert(tx.signer.clone(), *nonce);
+                touched.push(to.clone());
+            }
+            TxPayload::RegisterEmployee { employee } => {
+                self.employees.insert(employee.clone());
+            }
+            TxPayload::DeployContract { id, code, params, nonce } => {
+                self.deploy_contract(id, code, params, &tx.signer, at).map_err(TxError::Contract)?;
+                self.nonces.insert(tx.signer.clone(), *nonce);
+            }
+            TxPayload::FundContract { contract, amount, nonce } => {
+                let money = self
+                    .ledger
+                    .withdraw(UNIVERSITY, *amount, true)
+                    .map_err(TxError::Money)?;
+                if let Some(c) = self.contracts.get_mut(contract) {
+                    c.pool.add(money);
+                    let text = format!("В кассу контракта «{}»", c.current().title);
+                    self.ledger.note(UNIVERSITY, -(*amount as i64), text, false, at);
+                }
+                self.nonces.insert(tx.signer.clone(), *nonce);
+            }
+            TxPayload::OpenCase { contract, args, nonce } => {
+                let id = case_id(&tx.id());
+                self.open_case(config, contract, args, &tx.signer, &id, at)
+                    .map_err(TxError::Contract)?;
+                self.nonces.insert(tx.signer.clone(), *nonce);
+            }
+            TxPayload::CallCase { case, action, args, nonce } => {
+                self.call_case(config, case, action, args, &tx.signer, at)
+                    .map_err(TxError::Contract)?;
+                self.nonces.insert(tx.signer.clone(), *nonce);
+            }
+            TxPayload::RunDeadline { case, .. } => self.run_deadline(config, case, at),
+        }
+        // Контракт или выпуск могли пополнить фонд — гасим долги за баллы.
+        if !self.ledger.debts.is_empty() {
+            self.ledger.settle_debts(at);
         }
         for key in touched {
+            let balance = self.ledger.balance(&key);
             if let Some(s) = self.students.get_mut(&key) {
-                s.award_badges(at);
+                s.award_badges(balance, SAVER_POINTS * rate, at);
             }
         }
+        Ok(())
     }
 
-    fn spend(&mut self, student: &str, price: u64, nonce: u64, description: String, at: Option<Location>) {
-        let s = self.students.entry(student.to_owned()).or_default();
-        s.balance = s.balance.saturating_sub(price);
-        s.nonce = nonce;
-        s.history.push(HistoryEntry {
-            amount: -(price as i64),
-            description,
-            at,
-        });
+    /// Оплата организации. Здесь можно тратить и маркированные тенге.
+    fn spend(
+        &mut self,
+        tx: &Transaction,
+        to: &str,
+        price: u64,
+        nonce: u64,
+        description: String,
+        at: Option<Location>,
+    ) -> Result<(), TxError> {
+        self.ledger.pay(&tx.signer, to, price, true).map_err(TxError::Money)?;
+        self.ledger.note(to, price as i64, description.clone(), false, at);
+        self.ledger.note(&tx.signer, -(price as i64), description, false, at);
+        self.nonces.insert(tx.signer.clone(), nonce);
+        Ok(())
     }
 }

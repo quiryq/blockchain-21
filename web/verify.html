@@ -3,12 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>UniCoin · проверка транскрипта</title>
+  <title>UniCoin · проверка документа</title>
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" href="/static/icon-192.png">
 </head>
 <body>
   <header class="top">
-    <h1>Проверка транскрипта</h1>
+    <h1>Проверка документа</h1>
     <span class="sub">UniCoin · сверка с блокчейном</span>
   </header>
   <main class="narrow">
@@ -17,16 +18,85 @@
     <p class="small muted" id="check"></p>
   </main>
   <script type="module">
-    import { api, esc, short, fmtTime, renderTranscript, anchorBadge } from '/static/common.js';
+    import { api, esc, short, fmtTime, fmtDate, renderTranscript, anchorBadge, sha256File } from '/static/common.js';
     const params = new URLSearchParams(location.search);
-    const s = params.get('s') || '';
-    const h = params.get('h') || '';
     const verdict = document.getElementById('verdict');
     const details = document.getElementById('details');
-    try {
-      const r = await api(`/api/verify?s=${encodeURIComponent(s)}&h=${encodeURIComponent(h)}`);
+    const showCheck = (c) => {
       document.getElementById('check').textContent =
-        `Проверил узел «${r.check.node}» по своей копии цепочки (блоков: ${r.check.height + 1}), ${fmtTime(r.check.checked_at)}.`;
+        `Проверил узел «${c.node}» по своей копии цепочки (блоков: ${c.height + 1}), ${fmtTime(c.checked_at)}.`;
+    };
+    const showDetails = (html, sheet) => {
+      details.innerHTML = html;
+      details.classList.remove('hidden');
+      details.classList.toggle('sheet', Boolean(sheet));
+    };
+
+    /// Справка, транскрипт или обходной лист, выданные контрактом.
+    async function checkDocument(number, code) {
+      const r = await api(`/api/verify/document?d=${encodeURIComponent(number)}&k=${encodeURIComponent(code)}`);
+      showCheck(r.check);
+      const d = r.document;
+      const valid = r.status === 'valid';
+      verdict.innerHTML = `<div class="notice ${valid ? 'ok' : 'warn'}"><b>${valid ? 'Документ выдан и действует.' : 'Документ выдан, но срок его действия закончился.'}</b><br>
+        Номер ${esc(d.number)} записан в блоке #${d.block}, ${fmtTime(d.time)}.</div>
+        <p class="small muted">Это учебный образец, а не официальный документ университета.</p>`;
+      if (!r.full) {
+        return showDetails(`<h2>${esc(d.title)}</h2>
+          <p class="muted">Имя и содержание видны только по ссылке владельца: попросите показать QR из приложения.</p>`);
+      }
+      const p = r.person;
+      const fields = Object.entries(d.fields).filter(([k]) => k !== 'Вид');
+      showDetails(`
+        <div class="row"><div class="spacer small muted">УЧЕБНЫЙ ОБРАЗЕЦ · модель университета</div><span class="mono">${esc(d.number)}</span></div>
+        <h2 style="margin-top:14px; font-size:22px">${esc(d.title)}</h2>
+        <p style="font-size:18px">${d.kind === 'spravka' ? 'Выдана' : 'Студент:'} <b>${esc(p.name || 'имя хранит другой узел')}</b></p>
+        <table>
+          <tr><td class="muted">Номер студенческого</td><td>${esc(p.student_id || '—')}</td></tr>
+          ${p.group ? `<tr><td class="muted">Группа</td><td>${esc(p.group)}</td></tr>` : ''}
+          ${d.kind === 'spravka' ? '<tr><td class="muted">Подтверждает</td><td>обучается в университете</td></tr>' : ''}
+          ${fields.map(([k, v]) => `<tr><td class="muted">${esc(k)}</td><td>${esc({ ru: 'русский', kk: 'қазақша', en: 'english' }[v] || v)}</td></tr>`).join('')}
+          <tr><td class="muted">Дата выдачи</td><td>${fmtDate(d.time)}</td></tr>
+          ${d.valid_until ? `<tr><td class="muted">Действует до</td><td>${fmtDate(d.valid_until)}</td></tr>` : ''}
+          <tr><td class="muted">Подписали</td><td>${r.signed_by.length ? r.signed_by.map(esc).join(', ') : 'смарт-контракт, без участия человека'}</td></tr>
+        </table>
+        ${r.transcript ? `<div style="margin-top:16px">${renderTranscript(r.transcript)}<p class="small muted">Оценки показаны на день выдачи документа.</p></div>` : ''}
+        <div class="reg-qr" style="margin-top:16px">${r.qr_svg}</div>
+        <p class="no-print"><button class="secondary" onclick="print()">Распечатать или сохранить в PDF</button></p>`, true);
+    }
+
+    /// Меморандум или приказ: стороны, срок и сверка присланного файла.
+    async function checkMemorandum(id) {
+      const r = await api(`/api/verify/case?c=${encodeURIComponent(id)}`);
+      showCheck(r.check);
+      verdict.innerHTML = `<div class="notice ${r.active ? 'ok' : 'warn'}"><b>${esc(r.status)}</b></div>
+        <h2 style="margin-top:12px">${esc(r.title)}</h2>
+        <table>
+          <tr><td class="muted">Вид</td><td>${r.kind === 'order' ? 'Приказ ректора' : 'Меморандум'}</td></tr>
+          ${r.partner ? `<tr><td class="muted">Партнёр</td><td>${esc(r.partner)}</td></tr>` : ''}
+          <tr><td class="muted">Подписали</td><td>${r.signed_by.map(esc).join(', ')}${r.partner_person ? ` (${esc(r.partner_person)})` : ''}</td></tr>
+          <tr><td class="muted">Действует до</td><td>${fmtDate(r.valid_to)}</td></tr>
+          <tr><td class="muted">Запись</td><td>${r.block != null ? `блок #${r.block}, ${fmtTime(r.time)}` : 'ждёт блока'}</td></tr>
+          <tr><td class="muted">Отпечаток файла</td><td class="mono">${esc(r.file_hash)}</td></tr>
+        </table>
+        <p class="small muted">Учебный образец, а не официальный документ.</p>`;
+      showDetails(`<h2>Сверить файл</h2>
+        <p class="small muted">Выберите PDF, который вам прислали. Браузер посчитает его отпечаток и сравнит с записью в блокчейне. Файл никуда не отправляется.</p>
+        <input type="file" id="file"><div id="file-result"></div>`);
+      document.getElementById('file').addEventListener('change', async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        const same = (await sha256File(file)) === r.file_hash;
+        document.getElementById('file-result').innerHTML = `<div class="notice ${same ? 'ok' : 'err'}">${same
+          ? `«${esc(file.name)}» — тот самый файл, который подписали.`
+          : `«${esc(file.name)}» отличается от подписанного: его изменили или это другой документ.`}</div>`;
+      });
+    }
+
+    /// Транскрипт по ссылке из вкладки «Учёба»: s — ключ студента, h — хеш.
+    async function checkTranscript(s, h) {
+      const r = await api(`/api/verify?s=${encodeURIComponent(s)}&h=${encodeURIComponent(h)}`);
+      showCheck(r.check);
       if (r.status === 'unknown') {
         verdict.innerHTML = '<div class="notice err">Студента с таким ключом в блокчейне нет. Ссылка неверная.</div>';
       } else if (r.status === 'changed') {
@@ -43,9 +113,14 @@
                : 'ЕНТ и прошлые семестры не совпадают с записью в блокчейне или ещё не записаны.'}</div>
           <h2 style="margin-top:12px">${esc(t.name || 'Без имени')}</h2>
           <p class="small muted">Студенческий: ${esc(t.student_id || '—')} · ключ <span class="mono">${short(t.student)}</span></p>`;
-        details.innerHTML = renderTranscript(t);
-        details.classList.remove('hidden');
+        showDetails(renderTranscript(t), true);
       }
+    }
+
+    try {
+      if (params.get('d')) await checkDocument(params.get('d'), params.get('k') || '');
+      else if (params.get('c')) await checkMemorandum(params.get('c'));
+      else await checkTranscript(params.get('s') || '', params.get('h') || '');
     } catch (e) {
       verdict.innerHTML = `<div class="notice err">${esc(e.message)}</div>`;
     }

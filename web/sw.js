@@ -4,8 +4,9 @@
 // баланс опаснее, чем честно сказать «нет связи». Кэшируется только оболочка
 // страницы — чтобы без сети открывалось понятное сообщение, а не ошибка браузера.
 
-const CACHE = 'unicoin-shell-v1';
-const SHELL = ['/', '/static/style.css', '/static/common.js', '/static/crypto.js', '/static/student.js', '/static/icon-192.png'];
+const CACHE = 'unicoin-shell-v2';
+const SHELL = ['/', '/static/style.css', '/static/common.js', '/static/crypto.js', '/static/cases.js', '/static/ballot.js',
+  '/static/student.js', '/static/icon-192.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -22,7 +23,7 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
-  // API, панель и запросы к другим сайтам — мимо кэша.
+  // API, кабинеты и запросы к другим сайтам — мимо кэша.
   if (req.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/api/') || url.pathname.startsWith('/admin')) {
     return;
   }

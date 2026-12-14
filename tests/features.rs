@@ -6,8 +6,9 @@ mod common;
 
 use common::*;
 use unicoin::chain::Blockchain;
-use unicoin::config::{Shop, Subject, Teacher};
+use unicoin::config::{Subject, Teacher};
 use unicoin::keys::KeyPair;
+use unicoin::money::Shortage;
 use unicoin::storage::StudentInfo;
 use unicoin::transaction::{SemesterPart, Transaction, TxPayload};
 use unicoin::transcript::{self, PastCourse, Profile};
@@ -19,7 +20,7 @@ fn check(net: &Net, chain: &Blockchain, tx: &Transaction) -> Result<(), TxError>
 }
 
 fn balance(chain: &Blockchain, student: &KeyPair) -> u64 {
-    chain.state().student(&student.public_key()).map_or(0, |s| s.balance)
+    chain.state().balance(&student.public_key())
 }
 
 // ---------- парковка ----------
@@ -59,7 +60,7 @@ fn parking_without_enough_coins_is_rejected() {
     let chain = net.with_coins(&s, 15);
     assert_eq!(
         check(&net, &chain, &parking(&s, 2, 20, 1)),
-        Err(TxError::InsufficientFunds { balance: 15, price: 20 })
+        Err(TxError::Money(Shortage { available: 15, total: 15, need: 20 }))
     );
 }
 
@@ -87,7 +88,7 @@ fn parking_and_purchases_share_numbering() {
 
 #[test]
 fn parking_tariff_comes_from_shop() {
-    let mut shop = Shop::default_catalog();
+    let mut shop = catalog();
     shop.parking = Some(unicoin::config::ParkingTariff { price_per_hour: 7, hours: vec![3] });
     let net = Net::with_shop(shop);
     let s = KeyPair::generate("s");
@@ -142,7 +143,7 @@ fn genesis_rejects_teacher_with_unknown_subject() {
     let net = Net::new();
     let mut genesis = net.config.genesis.clone();
     genesis.teachers[1].subjects.push("history".into());
-    assert!(unicoin::config::ChainConfig::new(genesis, Shop::default_catalog()).is_err());
+    assert!(unicoin::config::ChainConfig::new(genesis, catalog()).is_err());
 }
 
 // ---------- бонус за серию посещений ----------
@@ -157,7 +158,7 @@ fn streak_of_lessons_gives_bonus() {
     }
     let reward = 2 * u64::from(STREAK_LENGTH);
     assert_eq!(balance(&chain, &s), reward + STREAK_BONUS);
-    let history = &chain.state().student(&s.public_key()).unwrap().history;
+    let history = &chain.state().ledger.history[&s.public_key()];
     assert!(history.last().unwrap().description.starts_with("Бонус"));
 }
 
@@ -258,6 +259,7 @@ fn info_with_past() -> StudentInfo {
                 PastCourse { semester: "2025 осень".into(), subject: "Physics".into(), credits: 5, points: 71 },
             ],
         },
+        ..StudentInfo::default()
     }
 }
 
@@ -331,7 +333,7 @@ fn defaults_are_not_written_so_old_genesis_keeps_its_hash() {
     assert_eq!(serde_json::to_string(&teacher).unwrap(), r#"{"name":"t","public_key":"k"}"#);
     let subject = Subject { id: "db".into(), name: "DB".into(), credits: 5 };
     assert_eq!(serde_json::to_string(&subject).unwrap(), r#"{"id":"db","name":"DB"}"#);
-    let mut shop = Shop::default_catalog();
+    let mut shop = catalog();
     shop.parking = None;
     assert!(!serde_json::to_string(&shop).unwrap().contains("parking"));
     // И наоборот: старые файлы читаются с новыми полями по умолчанию.

@@ -10,7 +10,12 @@ wallet.json
 /wallets
 /nodes
 /demo/unicoin
+/demo/unicoin-backup*
 /demo/run
 /demo/net
 /demo/ngrok-domain.txt
 parking.json
+corrections.json
+private.json
+elections.json
+secret.json

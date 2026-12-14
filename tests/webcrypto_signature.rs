@@ -10,6 +10,7 @@ mod common;
 
 use common::*;
 use unicoin::keys::verify_signature;
+use unicoin::storage::PrivateFields;
 use unicoin::transaction::{AttendanceEntry, Mark, SemesterPart, Transaction, TxPayload};
 use unicoin::validation::validate_tx;
 
@@ -58,5 +59,31 @@ fn browser_signed_checkin_and_purchase_pass_validation() {
     };
     assert_eq!(validate_tx(&purchase, chain.state(), &net.config), Ok(()));
     net.commit(&mut chain, vec![purchase]);
-    assert_eq!(chain.state().student(STUDENT).unwrap().balance, 2);
+    assert_eq!(chain.state().balance(STUDENT), 2);
+}
+
+/// Операции, подписанные настоящим `web/crypto.js` (scripts/tx-vector.mjs):
+/// строки для подписи в JS и в Rust совпадают, в том числе с кириллицей.
+#[test]
+fn transactions_signed_by_the_page_verify_on_the_node() {
+    #[derive(serde::Deserialize)]
+    struct Sealed {
+        sealed: PrivateFields,
+        hash: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        txs: Vec<Transaction>,
+        sealed: Sealed,
+    }
+    let vector: Vector = serde_json::from_str(include_str!("data/browser_txs.json")).unwrap();
+    assert_eq!(vector.txs.len(), 5);
+    assert!(vector.txs.iter().all(Transaction::verify));
+    assert_eq!(vector.sealed.sealed.hash(), vector.sealed.hash);
+
+    // Подпись покрывает аргументы: подмена значения её ломает.
+    let mut forged = vector.txs[2].clone();
+    let TxPayload::OpenCase { args, .. } = &mut forged.payload else { panic!("ожидали заявку") };
+    args.insert("lang".into(), "en".into());
+    assert!(!forged.verify());
 }

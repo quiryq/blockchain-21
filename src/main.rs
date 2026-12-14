@@ -6,17 +6,17 @@ use clap::{Parser, Subcommand};
 
 use unicoin::block::Block;
 use unicoin::config::{
-    ChainConfig, DEFAULT_CREDITS, Genesis, Member, NodeConfig, Shop, Subject, Teacher, read_json,
+    ChainConfig, DEFAULT_CREDITS, Genesis, Member, NodeConfig, ROLES, RoleHolder, Shop, Subject, Teacher, read_json,
 };
 use unicoin::keys::KeyPair;
 use unicoin::short;
 use unicoin::storage::{Storage, write_json};
 use unicoin::time::{format_timestamp, parse_date, unix_now};
-use unicoin::transaction::{Mark, Transaction, TxPayload};
+use unicoin::transaction::{Mark, Transaction, TxPayload, case_id};
 use unicoin::validation::validate_chain;
 
 #[derive(Parser)]
-#[command(name = "unicoin", version, about = "UniCoin: демо-блокчейн для университета на Proof of Authority")]
+#[command(name = "unicoin", version, about = "UniCoin: учебная модель цифрового тенге и смарт-контрактов для университета")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -24,7 +24,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Создать ключ валидатора или преподавателя
+    /// Создать ключ: валидатора, преподавателя, ректората, бухгалтерии…
     Keygen {
         /// Имя владельца: «Деканат», «Школа», «Иванова И. И.»
         #[arg(long)]
@@ -45,9 +45,13 @@ enum Command {
         /// Без списка предметов — все предметы
         #[arg(long = "teacher")]
         teachers: Vec<String>,
-        /// Ключи учебной части деканата (вторая подпись под исправлением оценки)
+        /// Ключи офиса регистратора (вторая подпись под исправлением оценки)
         #[arg(long = "dean")]
         deans: Vec<PathBuf>,
+        /// Роль и её ключ: rector=keys/rector.json. Роли: issuer, rector,
+        /// accountant, merchant, dorm, library, military, election
+        #[arg(long = "role")]
+        roles: Vec<String>,
         /// Предмет: id=Название или id=Название:кредиты, например pp1=PP1:5
         #[arg(long = "subject", required = true)]
         subjects: Vec<String>,
@@ -60,9 +64,15 @@ enum Command {
         /// Время старта сети (секунды Unix). По умолчанию — сейчас
         #[arg(long)]
         network_start: Option<u64>,
+        /// Сколько тенге стоит один балл
+        #[arg(long, default_value_t = 20)]
+        tenge_per_point: u64,
+        /// Сколько тенге выпущено на счёт университета при старте сети
+        #[arg(long, default_value_t = 0)]
+        initial_issue: u64,
         #[arg(long, default_value = "genesis.json")]
         out: PathBuf,
-        /// Каталог магазина: создаётся с ценами из ТЗ, если файла нет
+        /// Каталог магазина: создаётся с ценами по умолчанию, если файла нет
         #[arg(long, default_value = "shop.json")]
         shop: PathBuf,
     },
@@ -126,10 +136,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             validators,
             teachers,
             deans,
+            roles,
             subjects,
             semester_start,
             slot_seconds,
             network_start,
+            tenge_per_point,
+            initial_issue,
             out,
             shop,
         } => {
@@ -164,6 +177,22 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
+            let roles = roles
+                .iter()
+                .map(|r| {
+                    let (role, path) = r.split_once('=').context("роль задаётся как rector=keys/rector.json")?;
+                    if !ROLES.iter().any(|(id, _)| *id == role) {
+                        let known: Vec<&str> = ROLES.iter().map(|(id, _)| *id).collect();
+                        bail!("неизвестная роль «{role}»; есть: {}", known.join(", "));
+                    }
+                    let key = KeyPair::load(Path::new(path))?;
+                    Ok(RoleHolder {
+                        role: role.to_owned(),
+                        name: key.name().to_owned(),
+                        public_key: key.public_key(),
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
             let subjects = subjects
                 .iter()
                 .map(|s| {
@@ -195,6 +224,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 deans,
                 subjects,
                 semester_start,
+                tenge_per_point,
+                roles,
+                initial_issue,
             };
             if !shop.exists() {
                 write_json(&shop, &Shop::default_catalog())?;
@@ -206,6 +238,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             println!("Старт сети: {}, слот {} с", format_timestamp(start), slot_seconds);
             let order: Vec<_> = genesis.validators.iter().map(|v| v.name.as_str()).collect();
             println!("Очередь валидаторов: {}", order.join(" → "));
+            println!("1 балл = {tenge_per_point} ₸, стартовый выпуск {initial_issue} ₸");
         }
 
         Command::Node(NodeCommand::Run { config, public_url }) => {
@@ -220,7 +253,19 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Chain(ChainCommand::Validate { config }) => {
             let (chain_config, blocks) = load_node_chain(&config)?;
             let state = validate_chain(&blocks, &chain_config, unix_now())?;
-            println!("Цепочка корректна: блоков {}, студентов {}", blocks.len(), state.students.len());
+            println!(
+                "Цепочка корректна: блоков {}, студентов {}, контрактов {}, дел {}",
+                blocks.len(),
+                state.students.len(),
+                state.contracts.len(),
+                state.cases.len()
+            );
+            println!(
+                "Деньги сходятся: выпущено {} ₸, погашено {} ₸, на счетах и в контрактах {} ₸",
+                state.ledger.issued,
+                state.ledger.redeemed,
+                state.ledger.sum() + state.locked_money()
+            );
         }
 
         Command::Chain(ChainCommand::Show { config }) => {
@@ -285,12 +330,12 @@ fn describe_tx(tx: &Transaction, config: &ChainConfig) -> String {
             part.as_str()
         ),
         TxPayload::Purchase { item, price, nonce } => format!(
-            "Purchase {} {}: {price} монет (nonce {nonce})",
+            "Purchase {} {}: {price} ₸ (nonce {nonce})",
             short(&tx.signer),
             config.item_name(item)
         ),
         TxPayload::Parking { hours, price, nonce } => format!(
-            "Parking {} {hours} ч: {price} монет (nonce {nonce})",
+            "Parking {} {hours} ч: {price} ₸ (nonce {nonce})",
             short(&tx.signer)
         ),
         TxPayload::ProfileAnchor {
@@ -329,5 +374,18 @@ fn describe_tx(tx: &Transaction, config: &ChainConfig) -> String {
             &file_hash[..file_hash.len().min(12)]
         ),
         TxPayload::MigrateStudent { old, new } => format!("MigrateStudent {} → {}", short(old), short(new)),
+        TxPayload::Issue { amount, serial, basis } => format!("Issue №{serial}: +{amount} ₸ университету ({basis})"),
+        TxPayload::Redeem { account, amount, .. } => format!("Redeem {}: −{amount} ₸", short(account)),
+        TxPayload::Transfer { to, amount, .. } => format!("Transfer {} → {}: {amount} ₸", short(&tx.signer), short(to)),
+        TxPayload::RegisterEmployee { employee } => format!("RegisterEmployee {}", short(employee)),
+        TxPayload::DeployContract { id, code, .. } => format!("DeployContract {id}: {} строк кода", code.lines().count()),
+        TxPayload::FundContract { contract, amount, .. } => format!("FundContract {contract}: {amount} ₸"),
+        TxPayload::OpenCase { contract, .. } => {
+            format!("OpenCase {contract} → дело {} ({})", case_id(&tx.id()), short(&tx.signer))
+        }
+        TxPayload::CallCase { case, action, .. } => format!("CallCase {case}: {action} ({})", short(&tx.signer)),
+        TxPayload::RunDeadline { case, deadline } => {
+            format!("RunDeadline {case}: срок {}", format_timestamp(*deadline))
+        }
     }
 }
